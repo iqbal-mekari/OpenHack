@@ -41,7 +41,7 @@ export const GATEWAY_DEFAULTS = {port: 7869, maxRequests: 100, concurrency: 4, t
 /** Bodies read at once, so unfinished uploads cannot hold memory for many turns. */
 const MAX_BODIES = 2;
 /** StructuredOutput, and the scanner's source operations, which the client may replay through its own snapshot. */
-const ALLOWED_TOOLS = new Set<string>(["StructuredOutput", ...scanToolSet.definitions.map(tool => tool.name)]);
+const ALLOWED_TOOLS: ReadonlySet<string> = new Set<string>(["StructuredOutput", ...scanToolSet.definitions.map(tool => tool.name)]);
 
 /** The gateway refused what Claude Code did: the reason has already been sent, and nothing more is. */
 class GatewayRefusal extends Error {}
@@ -94,9 +94,9 @@ export function sanitizeClaudeEvent(event: Json): Json {
   return {type: "unsupported"};
 }
 
-/** A tool use the gateway never sends on: any tool but StructuredOutput and the scanner's source operations, and any server or MCP tool use. */
-function forbiddenTool(event: Json): boolean {
-  return contentOf(event).some(item => typeof item.type === "string" && item.type.endsWith("tool_use") && (item.type !== "tool_use" || typeof item.name !== "string" || !ALLOWED_TOOLS.has(item.name)));
+/** A tool use the gateway never sends on: any tool not in `tools`, and any server or MCP tool use. */
+function forbiddenTool(event: Json, tools: ReadonlySet<string>): boolean {
+  return contentOf(event).some(item => typeof item.type === "string" && item.type.endsWith("tool_use") && (item.type !== "tool_use" || typeof item.name !== "string" || !tools.has(item.name)));
 }
 
 /**
@@ -108,7 +108,7 @@ function forbiddenTool(event: Json): boolean {
  * the gateway reports it as an error instead. After a stop, lines the process had already
  * written are still checked and sent, so a later conflict reaches the client.
  */
-export function createGatewayMonitor(send: (frame: GatewayFrame) => void): (line: string) => void {
+export function createGatewayMonitor(send: (frame: GatewayFrame) => void, tools: ReadonlySet<string> = ALLOWED_TOOLS): (line: string) => void {
   let confirmed = false, halted = false, refused = false;
   const halt = (error: Error) => { if (halted) return; halted = true; throw error; };
   return line => {
@@ -116,7 +116,7 @@ export function createGatewayMonitor(send: (frame: GatewayFrame) => void): (line
     let event: Json | undefined;
     try { event = record(JSON.parse(line)); } catch { event = undefined; }
     if (!event) { send({t: "invalid"}); halt(new GatewayHalt()); return; }
-    if (forbiddenTool(event)) {
+    if (forbiddenTool(event, tools)) {
       refused = true;
       send({t: "error", message: "Claude Code tried to use a tool other than StructuredOutput or a scanner source operation; the turn was stopped."});
       halt(new GatewayRefusal());
@@ -164,10 +164,10 @@ const loginSchema = z.object({loggedIn: z.boolean().optional(), authMethod: z.st
 const unsupportedFlags = /unexpected argument|unrecognized option|unknown (?:option|feature)|invalid value.*(?:flag|argument)/i;
 const CLAUDE_MISSING = "claude could not start. Install the official CLI and make it available on PATH.";
 /** runCli's own failure messages carry no paths or output; anything else is replaced. */
-const forwardable = new Map([
-  ["Subscription CLI request timed out.", "The Claude Code turn timed out."],
-  ["Subscription CLI output exceeded its limit.", "Claude Code output exceeded its limit."],
-  [CLAUDE_MISSING, "Claude Code could not start on the host. Install it and make it available on PATH."],
+const forwardable = new Map<string, {message: string; reason: "timeout" | "output" | "missing"}>([
+  ["Subscription CLI request timed out.", {message: "The Claude Code turn timed out.", reason: "timeout"}],
+  ["Subscription CLI output exceeded its limit.", {message: "Claude Code output exceeded its limit.", reason: "output"}],
+  [CLAUDE_MISSING, {message: "Claude Code could not start on the host. Install it and make it available on PATH.", reason: "missing"}],
 ]);
 
 async function readBody(request: Request): Promise<string | undefined> {
@@ -183,6 +183,23 @@ async function readBody(request: Request): Promise<string | undefined> {
   }
   return Buffer.concat(parts).toString("utf8");
 }
+
+/** A refusal before or instead of a result. code is the machine-readable reason; each route formats it. */
+interface Refusal { status: number; message: string; code: string }
+/** What differs between the routes before a turn runs: the wording of shared refusals, their format, and the field check. */
+interface Route<T> {
+  words: {media: string; tooLarge: string; json: string};
+  refuse(refusal: Refusal): Response;
+  validate(body: unknown): {ok: true; turn: GatewayTurn; extra: T} | {ok: false; refusal: Refusal};
+}
+/** A reserved turn whose login check passed. release gives back the reservation; forget also drops the run. */
+interface Admitted<T> { turn: GatewayTurn; extra: T; run: AbortController; release(): void; forget(): void }
+/** How a turn ended, for a route that answers once instead of streaming frames. */
+type Outcome =
+  | {kind: "exit"; code: number; unsupportedFlags: boolean}
+  | {kind: "halt"}
+  | {kind: "refused"}
+  | {kind: "failed"; reason: "tempdir" | "timeout" | "output" | "missing" | "cancelled" | "other"};
 
 export function startClaudeGateway(options: GatewayOptions): GatewayServer {
   const models = [...(options.models ?? GATEWAY_DEFAULT_MODELS)];
@@ -203,7 +220,8 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
   const track = <T>(promise: Promise<T>): Promise<T> => { tasks.add(promise); void promise.catch(() => {}).finally(() => tasks.delete(promise)); return promise; };
   const spent = () => used + reserved >= maxRequests;
   // Not phrased or typed as a rate limit: the scanner retries those, and this does not clear by waiting.
-  const exhausted = () => json(403, {error: `This gateway has no turns left: it allows ${maxRequests} per run. Restart it on the host to allow more.`, code: TURNS_EXHAUSTED});
+  const EXHAUSTED: Refusal = {status: 403, message: `This gateway has no turns left: it allows ${maxRequests} per run. Restart it on the host to allow more.`, code: TURNS_EXHAUSTED};
+  const SHUTTING_DOWN: Refusal = {status: 503, message: "The gateway is shutting down.", code: "shutting_down"};
 
   const authorized = (request: Request) => {
     const header = request.headers.get("authorization") ?? "";
@@ -238,33 +256,28 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
     return login.pending;
   };
 
-  const turn = async (request: Request): Promise<Response> => {
-    if (closing) return refuse(503, "The gateway is shutting down.");
-    if (!/^application\/json\b/i.test(request.headers.get("content-type") ?? "")) return refuse(415, "Send the turn as application/json.");
-    if (spent()) return exhausted();
-    if (Number(request.headers.get("content-length") ?? "0") > GATEWAY_BODY_LIMIT) return refuse(413, "The turn is larger than the gateway accepts.");
+  /**
+   * Everything both routes do before a turn runs, in this order: shutdown, content type, the
+   * cap, the declared and actual body size (in a limited number of body-read slots), JSON, the
+   * route's field check, the cap again, the reservation, then the login check. Nothing is
+   * charged here. `prepare` runs once the reservation is held.
+   */
+  const admit = async <T>(request: Request, route: Route<T>, prepare?: () => void): Promise<Response | Admitted<T>> => {
+    if (closing) return route.refuse(SHUTTING_DOWN);
+    if (!/^application\/json\b/i.test(request.headers.get("content-type") ?? "")) return route.refuse({status: 415, message: route.words.media, code: "unsupported_media_type"});
+    if (spent()) return route.refuse(EXHAUSTED);
+    if (Number(request.headers.get("content-length") ?? "0") > GATEWAY_BODY_LIMIT) return route.refuse({status: 413, message: route.words.tooLarge, code: "too_large"});
     let text: string | undefined;
-    try { await bodies.acquire(request.signal); } catch { return refuse(400, "The client went away."); }
+    try { await bodies.acquire(request.signal); } catch { return route.refuse({status: 400, message: "The client went away.", code: "client_gone"}); }
     reading++;
     try { text = await readBody(request); } catch { text = ""; } finally { reading--; bodies.release(); }
-    if (text === undefined) return refuse(413, "The turn is larger than the gateway accepts.");
+    if (text === undefined) return route.refuse({status: 413, message: route.words.tooLarge, code: "too_large"});
     let body: unknown;
-    try { body = JSON.parse(text); } catch { return refuse(400, "The turn is not valid JSON."); }
-    const parsed = gatewayTurnSchema.safeParse(body);
-    if (!parsed.success) {
-      const issues = parsed.error.issues;
-      if (issues.some(issue => issue.code === "unrecognized_keys")) return refuse(400, "The turn has fields the gateway does not accept. Allowed fields: system, schema, model, effort, prompt.");
-      if (issues.some(issue => issue.code === "too_big")) return refuse(413, "A turn field is larger than the gateway accepts.");
-      return refuse(400, `The turn is missing a field or has one of the wrong type (${[...new Set(issues.map(issue => String(issue.path[0] ?? "body")))].slice(0, 5).join(", ")}).`);
-    }
-    const value: GatewayTurn = parsed.data;
-    const problem = gatewayTurnProblem(value);
-    if (problem) return refuse(problem.status, problem.message);
-    if (value.system.startsWith("-")) return refuse(400, "The system prompt may not start with a dash.");
-    if (!gatewayModelAllowed(value.model, models)) return refuse(400, `This gateway does not allow that model. Allowed: ${models.join(", ")}, or their claude-<name>-<version> IDs.`);
-    try { if (!record(JSON.parse(value.schema))) throw new Error(); } catch { return refuse(400, "The schema must be a JSON object."); }
-    if (closing) return refuse(503, "The gateway is shutting down.");
-    if (spent()) return exhausted();
+    try { body = JSON.parse(text); } catch { return route.refuse({status: 400, message: route.words.json, code: "invalid_json"}); }
+    const checked = route.validate(body);
+    if (!checked.ok) return route.refuse(checked.refusal);
+    if (closing) return route.refuse(SHUTTING_DOWN);
+    if (spent()) return route.refuse(EXHAUSTED);
     reserved++;
     let held = true;
     const release = () => { if (held) { held = false; reserved--; } };
@@ -274,66 +287,104 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
     request.signal.addEventListener("abort", abort, {once: true});
     if (request.signal.aborted || shutdown.signal.aborted) run.abort();
     const forget = () => { release(); runs.delete(run); request.signal.removeEventListener("abort", abort); };
-    // Anything unexpected between reserving and streaming gives the reservation back.
-    try { return await respond(request, value, run, release, forget); } catch (error) { forget(); throw error; }
+    // Anything unexpected between reserving and running gives the reservation back.
+    try {
+      prepare?.();
+      const state = await readiness();
+      if (run.signal.aborted || closing) { forget(); return route.refuse(closing ? SHUTTING_DOWN : {status: 503, message: "The turn was cancelled.", code: "cancelled"}); }
+      if (!state.ready) { forget(); return route.refuse({status: 503, message: state.message, code: "not_ready"}); }
+      return {turn: checked.turn, extra: checked.extra, run, release, forget};
+    } catch (error) { forget(); throw error; }
   };
 
-  /** The login check, then the turn's event stream. release gives back the reservation; forget also drops the run. */
-  const respond = async (request: Request, value: GatewayTurn, run: AbortController, release: () => void, forget: () => void): Promise<Response> => {
-    const state = await readiness();
-    if (run.signal.aborted || closing) { forget(); return refuse(503, closing ? "The gateway is shutting down." : "The turn was cancelled."); }
-    if (!state.ready) { forget(); return refuse(503, state.message); }
+  /**
+   * Runs one admitted turn: a place in the queue, a temporary folder, the charge, then the
+   * isolated claude process under the monitor. Every frame goes to `send`. Never rejects;
+   * gives the reservation, the run and the queue place back, and removes the folder.
+   */
+  const execute = async (job: Admitted<unknown>, send: (frame: GatewayFrame) => void, how: {heartbeat: boolean; tools: ReadonlySet<string>; label: string}): Promise<Outcome> => {
+    const {turn: value, run, release, forget} = job;
+    const heartbeat = how.heartbeat ? setInterval(() => send({t: "heartbeat"}), heartbeatMs) : undefined;
+    if (how.heartbeat) send({t: "heartbeat"});
+    let slot = false, charged = false, directory: string | undefined;
+    try {
+      await queue.acquire(run.signal);
+      slot = true;
+      run.signal.throwIfAborted();
+      try { directory = await mkdtemp(join(tmpdir(), "openhack-gateway-")); }
+      catch { send({t: "error", message: "The gateway could not create a temporary folder on the host."}); return {kind: "failed", reason: "tempdir"}; }
+      run.signal.throwIfAborted();
+      // Charged only now, as the claude process is about to start.
+      release(); used++; charged = true;
+      const number = used;
+      log(`Turn ${number} of ${maxRequests} started (${value.model}${how.label}).`);
+      const monitor = createGatewayMonitor(send, how.tools);
+      const result = await runner({
+        command: "claude", args: claudeTurnArgs({system: value.system, schema: value.schema, model: value.model, ...(value.effort ? {effort: value.effort} : {})}),
+        cwd: directory, input: value.prompt, env: subscriptionEnvironment(), signal: run.signal, timeoutMs, onStdoutLine: monitor,
+      });
+      const unsupported = result.exitCode !== 0 && unsupportedFlags.test(result.stderr);
+      send({t: "exit", code: result.exitCode, unsupportedFlags: unsupported});
+      log(`Turn ${number} finished (exit ${result.exitCode}).`);
+      return {kind: "exit", code: result.exitCode, unsupportedFlags: unsupported};
+    } catch (error) {
+      if (error instanceof GatewayHalt) { send({t: "stopped"}); log("A turn was stopped on an event the client checks."); return {kind: "halt"}; }
+      if (error instanceof GatewayRefusal) { log("A turn was stopped: Claude Code used a tool that is not allowed."); return {kind: "refused"}; }
+      // A claude that could not start never ran, so the turn is not charged.
+      if (charged && error instanceof Error && error.message === CLAUDE_MISSING) { used--; charged = false; }
+      const known = error instanceof Error ? forwardable.get(error.message) : undefined;
+      const message = known?.message ?? (run.signal.aborted ? "The turn was cancelled." : "Claude Code stopped unexpectedly.");
+      send({t: "error", message});
+      if (charged || !run.signal.aborted) log(`A turn stopped: ${message}`);
+      return {kind: "failed", reason: known?.reason ?? (run.signal.aborted ? "cancelled" : "other")};
+    } finally {
+      clearInterval(heartbeat);
+      forget();
+      if (slot) queue.release();
+      if (directory) await rm(directory, {recursive: true, force: true}).catch(() => {});
+    }
+  };
 
-    let output: ReadableStreamDefaultController<Uint8Array> | undefined, closed = false;
-    const encoder = new TextEncoder();
-    // Server-sent events: proxies pass text/event-stream on at once, where they may hold other streams back.
-    const send = (frame: GatewayFrame) => { if (closed || !output) return; try { output.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`)); } catch { closed = true; } };
-    const finish = () => { if (closed) return; closed = true; try { output?.close(); } catch { /* Already closed by the client. */ } };
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) { output = controller; },
-      // The client went away: stop the host process.
-      cancel() { closed = true; run.abort(); },
-    });
-    track((async () => {
-      const heartbeat = setInterval(() => send({t: "heartbeat"}), heartbeatMs);
-      send({t: "heartbeat"});
-      let slot = false, charged = false, directory: string | undefined;
-      try {
-        await queue.acquire(run.signal);
-        slot = true;
-        run.signal.throwIfAborted();
-        try { directory = await mkdtemp(join(tmpdir(), "openhack-gateway-")); }
-        catch { send({t: "error", message: "The gateway could not create a temporary folder on the host."}); return; }
-        run.signal.throwIfAborted();
-        // Charged only now, as the claude process is about to start.
-        release(); used++; charged = true;
-        const number = used;
-        log(`Turn ${number} of ${maxRequests} started (${value.model}).`);
-        const monitor = createGatewayMonitor(send);
-        const result = await runner({
-          command: "claude", args: claudeTurnArgs({system: value.system, schema: value.schema, model: value.model, ...(value.effort ? {effort: value.effort} : {})}),
-          cwd: directory, input: value.prompt, env: subscriptionEnvironment(), signal: run.signal, timeoutMs, onStdoutLine: monitor,
-        });
-        send({t: "exit", code: result.exitCode, unsupportedFlags: result.exitCode !== 0 && unsupportedFlags.test(result.stderr)});
-        log(`Turn ${number} finished (exit ${result.exitCode}).`);
-      } catch (error) {
-        if (error instanceof GatewayHalt) { send({t: "stopped"}); log("A turn was stopped on an event the client checks."); return; }
-        if (error instanceof GatewayRefusal) { log("A turn was stopped: Claude Code used a tool that is not allowed."); return; }
-        // A claude that could not start never ran, so the turn is not charged.
-        if (charged && error instanceof Error && error.message === CLAUDE_MISSING) { used--; charged = false; }
-        const message = error instanceof Error && forwardable.has(error.message) ? forwardable.get(error.message)!
-          : run.signal.aborted ? "The turn was cancelled." : "Claude Code stopped unexpectedly.";
-        send({t: "error", message});
-        if (charged || !run.signal.aborted) log(`A turn stopped: ${message}`);
-      } finally {
-        clearInterval(heartbeat);
-        forget();
-        if (slot) queue.release();
-        if (directory) await rm(directory, {recursive: true, force: true}).catch(() => {});
-        finish();
+  const turnRoute: Route<undefined> = {
+    words: {media: "Send the turn as application/json.", tooLarge: "The turn is larger than the gateway accepts.", json: "The turn is not valid JSON."},
+    refuse: refusal => json(refusal.status, refusal.code === TURNS_EXHAUSTED ? {error: refusal.message, code: refusal.code} : {error: refusal.message}),
+    validate(body) {
+      const fail = (status: number, message: string) => ({ok: false as const, refusal: {status, message, code: "invalid_request"}});
+      const parsed = gatewayTurnSchema.safeParse(body);
+      if (!parsed.success) {
+        const issues = parsed.error.issues;
+        if (issues.some(issue => issue.code === "unrecognized_keys")) return fail(400, "The turn has fields the gateway does not accept. Allowed fields: system, schema, model, effort, prompt.");
+        if (issues.some(issue => issue.code === "too_big")) return fail(413, "A turn field is larger than the gateway accepts.");
+        return fail(400, `The turn is missing a field or has one of the wrong type (${[...new Set(issues.map(issue => String(issue.path[0] ?? "body")))].slice(0, 5).join(", ")}).`);
       }
-    })());
-    return new Response(stream, {status: 200, headers: {"content-type": "text/event-stream", "cache-control": "no-cache, no-store, no-transform", "x-accel-buffering": "no", "x-content-type-options": "nosniff", [GATEWAY_HEADER]: "1"}});
+      const value: GatewayTurn = parsed.data;
+      const problem = gatewayTurnProblem(value);
+      if (problem) return fail(problem.status, problem.message);
+      if (value.system.startsWith("-")) return fail(400, "The system prompt may not start with a dash.");
+      if (!gatewayModelAllowed(value.model, models)) return fail(400, `This gateway does not allow that model. Allowed: ${models.join(", ")}, or their claude-<name>-<version> IDs.`);
+      try { if (!record(JSON.parse(value.schema))) throw new Error(); } catch { return fail(400, "The schema must be a JSON object."); }
+      return {ok: true, turn: value, extra: undefined};
+    },
+  };
+
+  /** The scanner route: the turn's sanitized events as server-sent events, as they happen. */
+  const turn = async (request: Request): Promise<Response> => {
+    const admitted = await admit(request, turnRoute);
+    if (admitted instanceof Response) return admitted;
+    try {
+      let output: ReadableStreamDefaultController<Uint8Array> | undefined, closed = false;
+      const encoder = new TextEncoder();
+      // Server-sent events: proxies pass text/event-stream on at once, where they may hold other streams back.
+      const send = (frame: GatewayFrame) => { if (closed || !output) return; try { output.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`)); } catch { closed = true; } };
+      const finish = () => { if (closed) return; closed = true; try { output?.close(); } catch { /* Already closed by the client. */ } };
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) { output = controller; },
+        // The client went away: stop the host process.
+        cancel() { closed = true; admitted.run.abort(); },
+      });
+      track((async () => { try { await execute(admitted, send, {heartbeat: true, tools: ALLOWED_TOOLS, label: ""}); } finally { finish(); } })());
+      return new Response(stream, {status: 200, headers: {"content-type": "text/event-stream", "cache-control": "no-cache, no-store, no-transform", "x-accel-buffering": "no", "x-content-type-options": "nosniff", [GATEWAY_HEADER]: "1"}});
+    } catch (error) { admitted.forget(); throw error; }
   };
 
   const server = Bun.serve({
