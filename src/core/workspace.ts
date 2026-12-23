@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import { reasoningEfforts, type AgentClient } from "../harnesses/code-scanning/openai";
 import { createClient, defaultModel, providerStatuses, requireProvider } from "../providers";
-import { GATEWAY_URL_VARIABLE, gatewayMode, gatewayOnlyMessage } from "../providers/claude-gateway";
+import { GATEWAY_URL_VARIABLE, gatewayConfig, gatewayMode, gatewayModelAllowed, gatewayOnlyMessage, gatewayStatus } from "../providers/claude-gateway";
 import { KeyRejectedError, checkEndpointKey, listProviderModels, morphCatalog, morphPrices } from "../providers/models";
 import { LEGACY_CUSTOM_ID, MORPH_BASE_URL, customEndpointSchema, customKeyName, providerLabel, customRef, customRefId, isCustomRef } from "../shared/providers";
 import type { CustomEndpoint, ProviderModel, ProviderRef } from "../shared/providers";
@@ -153,12 +153,44 @@ export class LocalWorkspace {
     return pending;
   }
   /**
+   * In gateway mode the engine talks to the gateway's OpenAI-compatible endpoint. The gateway keeps no
+   * conversation state, and the subscription behind it has no per-token price.
+   */
+  private async gatewayPentestModel(choice?: {provider: string; name: string}): Promise<PentestModel> {
+    const settings = await this.getConfiguration();
+    const through = `OpenHack is set to use only Claude Code through the host Claude gateway (${GATEWAY_URL_VARIABLE})`;
+    if (choice && choice.provider !== "claude-code") {
+      const name = providerLabel(choice.provider, settings.customEndpoints ?? []);
+      return {ok: false, detail: `This pentest runs on ${name}, but ${through}. Start a new pentest on Claude Code, or unset the gateway variables.`};
+    }
+    let token = "";
+    // The gateway writes its own messages; the token is taken out of whatever is shown.
+    const refused = (detail: string): PentestModel => ({ok: false, detail: token ? detail.replaceAll(token, "[token]") : detail});
+    try {
+      const gateway = gatewayConfig();
+      token = gateway.token;
+      const status = await gatewayStatus(gateway);
+      if (!status.ready) return refused(status.message || "The host Claude gateway is not ready.");
+      if (status.remaining === 0) return refused("The host Claude gateway has no turns left in this run. Restart it on the host to allow more.");
+      const configured = settings.models?.["claude-code"] ?? (settings.provider === "claude-code" ? settings.model : undefined);
+      const model = choice?.name ?? (configured && gatewayModelAllowed(configured, status.models) ? configured : status.models[0]);
+      if (!model) return refused("The host Claude gateway lists no models.");
+      if (!gatewayModelAllowed(model, status.models)) return refused(`The host Claude gateway does not allow the model ${model}. Allowed: ${status.models.join(", ")}, or their claude-<name>-<version> IDs.`);
+      return {
+        ok: true, gateway: true, label: providerLabel("claude-code"), ref: "claude-code", model, api: "chat_completions",
+        baseUrl: `${gateway.url.origin}/v1`, key: gateway.token, stateless: true, compaction: false, outputMode: "two_step",
+      };
+    } catch (error) {
+      return refused(error instanceof Error ? error.message : "The host Claude gateway could not be reached.");
+    }
+  }
+  /**
    * The model pentests run on: the default provider when it can run them (OpenAI,
    * Morph or a custom endpoint), else the first of those that is connected.
    */
   private async pentestModel(choice?: {provider: string; name: string}): Promise<PentestModel> {
-    // The host Claude gateway is then the only provider, and pentests cannot run on Claude Code.
-    if (gatewayMode()) return {ok: false, detail: `Pentests are turned off: OpenHack is set to use only Claude Code through the host Claude gateway (${GATEWAY_URL_VARIABLE}), and pentests run on OpenAI, Morph or an OpenAI-compatible endpoint.`};
+    // The host Claude gateway is then the only provider: nothing below may be reached.
+    if (gatewayMode()) return this.gatewayPentestModel(choice);
     const settings = await this.getConfiguration();
     const saved = await readCredentials(this.home);
     const credentials = effectiveCredentials(saved);

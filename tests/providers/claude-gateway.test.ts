@@ -367,9 +367,8 @@ describe("gateway mode", () => {
     const home = await mkdtemp(join(tmpdir(), "openhack-gateway-home-"));
     try {
       const workspace = new LocalWorkspace({home, listModels: async () => []});
-      const pentest = await (workspace as unknown as {pentestModel(): Promise<{ok: boolean; detail?: string}>}).pentestModel();
-      expect(pentest.ok).toBe(false);
-      expect(pentest.detail).toContain("Pentests are turned off");
+      const pentest = await (workspace as unknown as {pentestModel(): Promise<{ok: boolean; gateway?: boolean; baseUrl?: string}>}).pentestModel();
+      expect(pentest).toMatchObject({ok: true, gateway: true, baseUrl: `${config.url.origin}/v1`});
       const view = await workspace.getSettings();
       expect(view.provider).toBe("claude-code");
       expect(view.model).toBe("sonnet");
