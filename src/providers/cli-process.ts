@@ -46,6 +46,13 @@ export const runCli: CliRunner = request => new Promise((resolve, reject) => {
   });
   let stdout = "", stderr = "", lineBuffer = "", bytes = 0, failure: Error | undefined;
   let escalation: ReturnType<typeof setTimeout> | undefined;
+  let settled = false, exited: number | null | undefined, grace: ReturnType<typeof setTimeout> | undefined;
+  // After a stop, or once the CLI has exited, do not wait longer than this for its pipes to close.
+  function settleSoon(delay = 1000) {
+    if (exited === undefined || settled) return;
+    clearTimeout(grace);
+    grace = setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); settle(exited ?? null); }, delay);
+  }
   const killGroup = (signal: NodeJS.Signals) => {
     try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, signal); else child.kill(signal); } catch { /* Child may already have exited. */ }
   };
@@ -53,6 +60,7 @@ export const runCli: CliRunner = request => new Promise((resolve, reject) => {
     if (failure) return;
     failure = error; killGroup("SIGTERM");
     escalation = setTimeout(() => killGroup("SIGKILL"), 1000);
+    settleSoon();
   };
   const aborted = () => stop(new Error("Subscription CLI request cancelled."));
   request.signal.addEventListener("abort", aborted, {once: true});
@@ -78,7 +86,13 @@ export const runCli: CliRunner = request => new Promise((resolve, reject) => {
   child.stderr.on("data", chunk => receive(chunk, "stderr"));
   child.on("error", () => { failure ??= new Error(`${request.command} could not start. Install the official CLI and make it available on PATH.`); });
   child.stdin.on("error", () => { /* EPIPE is reported through the child exit result. */ });
-  child.on("close", code => {
+  // A descendant in its own session can keep the output pipes open after the CLI exits, and
+  // "close" would wait for it. Once the CLI has exited, settle after a short grace instead.
+  child.on("exit", code => { exited = code; settleSoon(failure ? 1000 : 2000); });
+  child.on("close", code => settle(code));
+  const settle = (code: number | null) => {
+    if (settled) return;
+    settled = true; clearTimeout(grace);
     if (lineBuffer.trim()) {
       try { request.onStdoutLine?.(lineBuffer); } catch (error) { failure ??= error instanceof Error ? error : new Error("Invalid CLI output."); }
     }
@@ -87,6 +101,6 @@ export const runCli: CliRunner = request => new Promise((resolve, reject) => {
     if (failure) killGroup("SIGKILL");
     cleanup();
     if (failure) reject(failure); else resolve({stdout, stderr, exitCode: code ?? 1});
-  });
+  };
   child.stdin.end(request.input ?? "");
 });

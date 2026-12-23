@@ -144,21 +144,29 @@ export OPENHACK_CLAUDE_GATEWAY_TOKEN='<contents of the token file>'
 openhack scan /path/to/project --claude-code
 ```
 
-While these variables are set, Claude Code through the gateway is the only provider: every other provider, the Codex and local Claude Code CLIs, and pentests are refused with a message that says so. If either variable is set and the configuration is invalid or incomplete, OpenHack stops with an error instead of using another provider. The client honours `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`.
+While these variables are set, Claude Code through the gateway is the only provider: every other provider, the Codex and local Claude Code CLIs, API key checks and pentests are refused with a message that says so. If either variable is set and the configuration is invalid or incomplete, OpenHack stops with an error instead of using another provider. A model the gateway does not allow is refused before a scan is created.
+
+- The address must use `http://` and point at this machine (`localhost`, `127.0.0.1`, `[::1]`) or at `host.docker.internal`.
+- The gateway and proxy settings must come from the environment OpenHack starts with. Bun loads `.env` files from the folder a process starts in, so if a `.env` file there sets `OPENHACK_CLAUDE_GATEWAY_URL`, `OPENHACK_CLAUDE_GATEWAY_TOKEN`, `HTTP_PROXY` or `NO_PROXY` (in either case), gateway mode stops with an error naming the file. Start OpenHack from another folder. `.env` files still work as before for the other providers.
+- The client reaches the gateway through `http_proxy`/`HTTP_PROXY` when set (the lower-case one wins, even when empty), except for hosts listed in `no_proxy`/`NO_PROXY`. Turns stream as server-sent events, which proxies pass on as they arrive.
+- `openhack dashboard start` refuses to reuse a running dashboard that was started with a different gateway setting; stop it first.
 
 Limits, set with options to `bun run claude-gateway` (see `--help`):
 
-- `--max-requests` (default 100): turns allowed for one run of the gateway. After that it refuses turns until it is restarted.
+- `--max-requests` (default 100): turns allowed for one run of the gateway. Only turns whose `claude` process started count. When none are left, a scan stops as partial with a message that says so, and continues on resume once the gateway has been restarted.
 - `--concurrency` (default 4): turns run at once; the rest wait their turn.
-- `--timeout` (default 300 seconds): the longest one turn may run.
+- `--timeout` (default 300 seconds): the longest one turn may run, not counting the time it waits for a free slot.
 - `--models` (default `sonnet,opus,haiku`): allowed model names. Each also allows its `claude-<name>-<version>` IDs.
+- `--port` (default 7869, or 0 for any free port). `--new-token` writes a new token only once the port is open, so a failed start never replaces the token a running gateway uses.
+- Field sizes: system prompt and schema up to 120 KiB each, prompt up to 8 MiB. A NUL character in the system prompt, schema or model is refused. Both are checked before a turn counts.
 
 Security:
 
-- The gateway listens on the loopback address only, needs the bearer token on every request (compared in constant time), and refuses requests from web pages.
-- A client sends typed fields only: system prompt, JSON schema, model, effort and prompt. The gateway refuses unknown fields, models outside the allowed list, oversized bodies and system prompts that start with a dash, and builds the `claude` command itself with the same isolation as a local Claude Code scan, with native tools and MCP servers turned off. A client cannot choose flags, paths or environment variables.
+- The gateway listens on the loopback address only, needs the bearer token on every request (compared in constant time), and refuses requests from web pages. It reads at most two request bodies at once, and refuses a turn before reading its body when none are left.
+- A client sends typed fields only: system prompt, JSON schema, model, effort and prompt. The gateway refuses unknown fields, models outside the allowed list, oversized fields and system prompts that start with a dash, and builds the `claude` command itself with the same isolation as a local Claude Code scan, with native tools and MCP servers turned off. A client cannot choose flags, paths or environment variables.
 - The gateway checks the login with `claude auth status` and accepts a Claude account login; it never reads credential files.
-- Only the event fields OpenHack's checks need are sent back, so host paths, session IDs and account details stay on the host. If Claude Code reports any tool other than `StructuredOutput` or any MCP server, the gateway stops the turn. When the client disconnects or cancels, the host process is terminated.
+- Only the event fields OpenHack's checks need are sent back, so host paths, session IDs and account details stay on the host; the text of a failed result is replaced with a fixed message. The gateway stops the `claude` process on every event a local scan stops on, and if Claude Code reports or uses any tool other than `StructuredOutput` and the scanner's source operations, any server or MCP tool, or any MCP server. When the client disconnects or cancels, the host process is terminated.
+- On `SIGINT`, `SIGTERM` or `SIGHUP` the gateway stops every running turn and login check, including processes that ignore `SIGTERM`, and exits once they are gone and their temporary folders are removed (at most 20 seconds). A process that moves into its own session cannot hold a turn or its slot past the time limit, but it is not part of the process group the gateway stops.
 - Every turn counts against your Claude plan's usage limits.
 
 ## Dashboard

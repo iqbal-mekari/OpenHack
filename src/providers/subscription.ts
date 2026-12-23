@@ -76,7 +76,9 @@ abstract class SubscriptionClient implements AgentClient {
     const allowTools = options.allowTools !== false;
     options.signal.throwIfAborted();
     this.readiness ??= this.probe(options.signal);
-    const readiness = await this.readiness;
+    let readiness: SubscriptionReadiness;
+    // A probe that failed (a network error, a refused request) is not kept: the next task probes again.
+    try { readiness = await this.readiness; } catch (error) { this.readiness = undefined; throw error; }
     if (!readiness.ready) this.readiness = undefined;
     options.signal.throwIfAborted();
     if (!readiness.ready) throw new Error(readiness.message);

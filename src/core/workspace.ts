@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import { reasoningEfforts, type AgentClient } from "../harnesses/code-scanning/openai";
 import { createClient, defaultModel, providerStatuses, requireProvider } from "../providers";
-import { GATEWAY_URL_VARIABLE, gatewayMode } from "../providers/claude-gateway";
+import { GATEWAY_URL_VARIABLE, gatewayMode, gatewayOnlyMessage } from "../providers/claude-gateway";
 import { KeyRejectedError, checkEndpointKey, listProviderModels, morphCatalog, morphPrices } from "../providers/models";
 import { LEGACY_CUSTOM_ID, MORPH_BASE_URL, customEndpointSchema, customKeyName, providerLabel, customRef, customRefId, isCustomRef } from "../shared/providers";
 import type { CustomEndpoint, ProviderModel, ProviderRef } from "../shared/providers";
@@ -117,7 +117,7 @@ export class LocalWorkspace {
     this.requireModel(provider, chosen, current);
     const settings = settingsSchema.parse({...current, provider, model: chosen, ...(keepReasoning ? {} : {reasoning: undefined})});
     const credentials = await readCredentials(this.home);
-    if (this.checkProvider) await requireProvider(settings.provider, credentials, settings.customEndpoints ?? []);
+    if (this.checkProvider) await requireProvider(settings.provider, credentials, settings.customEndpoints ?? [], settings.model);
     return {client: this.clientFactory(settings, effectiveCredentials(credentials)), settings};
   }
   /** The endpoint a custom provider ref points to, from the current settings. */
@@ -324,6 +324,8 @@ export class LocalWorkspace {
    * cannot be reached or cannot list models is not proof the key is bad.
    */
   async verifyCredential(provider: CredentialProvider, key: string): Promise<void> {
+    // Checking a key contacts its provider directly, which the gateway setup rules out.
+    if (gatewayMode()) throw new Error(gatewayOnlyMessage("Checking an API key"));
     const endpoint = this.endpointForRef(provider as ProviderRef, await this.getConfiguration());
     if (isCustomRef(provider) && (!endpoint || endpoint.auth === "none")) return;
     try { await this.modelLister(provider as ProviderRef, {key, endpoint}); }
@@ -414,7 +416,7 @@ export class LocalWorkspace {
       this.requireModel(merged.provider, merged.model, merged);
       const settings = settingsSchema.parse({...merged, reasoning: merged.reasoning ?? undefined});
       const credentials = await readCredentials(this.home);
-      if (this.checkProvider) await requireProvider(settings.provider, credentials, settings.customEndpoints ?? []);
+      if (this.checkProvider) await requireProvider(settings.provider, credentials, settings.customEndpoints ?? [], settings.model);
       const client = this.clientFactory(settings, effectiveCredentials(credentials));
       const report = newReport(root, settings.model);
       report.provider = settings.provider;
@@ -435,7 +437,7 @@ export class LocalWorkspace {
       if (!report.execution || report.execution.planVersion !== 2) throw new Error("This scan has no resumable checkpoint. Start a new scan.");
       const settings = settingsSchema.parse({...await this.getConfiguration(), ...report.execution, provider: report.provider ?? "openai", model: report.model, reasoning: report.execution.reasoning, steps: valid.steps ?? report.execution.steps});
       const credentials = await readCredentials(this.home);
-      if (this.checkProvider) await requireProvider(settings.provider, credentials, settings.customEndpoints ?? []);
+      if (this.checkProvider) await requireProvider(settings.provider, credentials, settings.customEndpoints ?? [], settings.model);
       const client = this.clientFactory(settings, effectiveCredentials(credentials));
       report.execution.steps = settings.steps;
       report.state = "running"; report.phase = "Resuming scan"; report.finishedAt = undefined; report.error = undefined; report.paused = undefined;

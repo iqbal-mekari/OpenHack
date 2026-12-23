@@ -5,7 +5,7 @@ import { MORPH_BASE_URL, customKeyName, customRef, isCustomRef, customRefId, pro
 import { AnthropicClient } from "./anthropic";
 import { ChatCompletionsClient, endpointRequest } from "./chat-completions";
 import { ClaudeCodeClient, CodexClient, probeSubscriptionLogin } from "./subscription";
-import { ClaudeGatewayClient, gatewayConfig, gatewayMode, gatewayOnlyMessage, gatewayStatus } from "./claude-gateway";
+import { ClaudeGatewayClient, gatewayConfig, gatewayMode, gatewayModelAllowed, gatewayOnlyMessage, gatewayStatus } from "./claude-gateway";
 
 export function defaultModel(provider: ProviderId): string {
   // The gateway allows model families; its first default is the one it is sure to accept.
@@ -116,12 +116,15 @@ export async function providerStatuses(refresh = false, saved: ApiCredentials = 
 
 const API_NAMES: Record<"openai" | "anthropic" | "morph", string> = { openai: "an OpenAI", anthropic: "an Anthropic", morph: "a Morph" };
 
-export async function requireProvider(provider: ProviderRef, saved: ApiCredentials = {}, customEndpoints: CustomEndpoint[] = []): Promise<void> {
+/** Throws when the provider cannot run now. In gateway mode it also refuses a model the gateway does not allow, before anything is created. */
+export async function requireProvider(provider: ProviderRef, saved: ApiCredentials = {}, customEndpoints: CustomEndpoint[] = [], model?: string): Promise<void> {
   if (gatewayMode()) {
     const gateway = gatewayConfig();
     if (provider !== "claude-code") throw new Error(gatewayOnlyMessage());
     const status = await gatewayStatus(gateway);
     if (!status.ready) throw new Error(status.message);
+    if (model !== undefined && !gatewayModelAllowed(model, status.models)) throw new Error(`The host Claude gateway does not allow the model ${model}. Allowed: ${status.models.join(", ")}, or their claude-<name>-<version> IDs. Choose one in Settings or with --model.`);
+    if (status.remaining === 0) throw new Error("The host Claude gateway has no turns left in this run. Restart it on the host to allow more.");
     return;
   }
   if (provider === "openai" || provider === "anthropic" || provider === "morph") {

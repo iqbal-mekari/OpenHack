@@ -147,7 +147,7 @@ describe("host Claude gateway: requests", () => {
     const third = await post(server, turn());
     expect(third.status).toBe(403);
     const message = ((await third.json()) as {error: string}).error;
-    expect(message).toContain("all 2 turns");
+    expect(message).toContain("no turns left");
     expect(isRateLimit(message)).toBe(false);
     const error = await runGatewayTurn(config, turn(), {signal: new AbortController().signal, onStdoutLine() {}}).catch(failure => failure as Error);
     expect(error).toBeInstanceOf(Error);
@@ -206,13 +206,17 @@ describe("host Claude gateway: the turn stream", () => {
     ["no MCP server list", {type: "system", subtype: "init", tools: ["StructuredOutput"]}],
   ] as const) {
     test(`stops the host process when init shows ${name}`, async () => {
-      const state = fake([emitThenHang([init, {type: "assistant", message: {content: [{type: "text", text: "x"}]}}])]);
+      let stopped = false;
+      const state = fake([request => emitThenHang([init, {type: "assistant", message: {content: [{type: "text", text: "x"}]}}])(request).catch(error => { stopped = true; throw error; })]);
       const {config} = gateway(state);
-      const lines: string[] = [];
-      const error = await runGatewayTurn(config, turn(), {signal: new AbortController().signal, onStdoutLine: line => lines.push(line)}).catch(failure => failure as Error);
+      const lines: string[] = [], monitor = createClaudeProtocolMonitor();
+      const error = await runGatewayTurn(config, turn(), {signal: new AbortController().signal, onStdoutLine: line => { lines.push(line); monitor(line); }}).catch(failure => failure as Error);
       expect(error).toBeInstanceOf(Error);
-      expect((error as Error).message).toContain("the turn was stopped");
-      expect(lines).toHaveLength(0);
+      // The client reaches the same verdict as a local turn; the gateway has already stopped the process.
+      expect((error as Error).message).toMatch(/despite scanner restrictions|did not confirm/);
+      expect(stopped).toBe(true);
+      expect(lines.join("\n")).not.toContain("Bash");
+      expect(lines.join("\n")).not.toContain("files");
       expect(state.turns).toHaveLength(1);
     });
   }
@@ -220,8 +224,8 @@ describe("host Claude gateway: the turn stream", () => {
   test("stops output that arrives before the isolation is confirmed, and hook events", async () => {
     for (const events of [[result(envelope({summary: "x"}))], [{type: "system", subtype: "hook_started"}, INIT]]) {
       const {config} = gateway(fake([emit(events)]));
-      const error = await runGatewayTurn(config, turn(), {signal: new AbortController().signal, onStdoutLine() {}}).catch(failure => failure as Error);
-      expect((error as Error).message).toContain("the turn was stopped");
+      const error = await runGatewayTurn(config, turn(), {signal: new AbortController().signal, onStdoutLine: createClaudeProtocolMonitor()}).catch(failure => failure as Error);
+      expect((error as Error).message).toMatch(/did not confirm|ran a hook/);
     }
   });
 
@@ -236,13 +240,14 @@ describe("host Claude gateway: the turn stream", () => {
     await until(() => state.aborted.includes(state.turns[0]!));
   });
 
-  test("terminates the host process when the client's event check stops the turn", async () => {
+  test("stops the host process on a source request, as the local check does", async () => {
     const native = {type: "assistant", message: {content: [{type: "tool_use", id: "toolu_1", name: "read_file", input: {path: "src/app.ts", start: 1}}]}};
-    const state = fake([emitThenHang([INIT, native])]);
+    let stopped = false;
+    const state = fake([request => emitThenHang([INIT, native])(request).catch(error => { stopped = true; throw error; })]);
     const {config} = gateway(state);
     const error = await runGatewayTurn(config, turn(), {signal: new AbortController().signal, onStdoutLine: createClaudeProtocolMonitor()}).catch(failure => failure as Error);
     expect((error as Error).name).toBe("ClaudeSourceRequest");
-    await until(() => state.aborted.includes(state.turns[0]!));
+    expect(stopped).toBe(true);
   });
 
   test("a queued turn that is cancelled never starts and gives its place back", async () => {
@@ -306,7 +311,6 @@ describe("Claude gateway client", () => {
     expect(answer).toEqual({summary: "Reviewed src/app.ts"});
     expect(tools).toEqual([["list_files", {contains: "src", offset: 0}], ["read_file", {path: "src/app.ts", start: 1}]]);
     expect(state.turns).toHaveLength(3);
-    expect(state.aborted).toContain(state.turns[1]!);
     expect(state.turns[2]!.input).toContain("export const value = 1;");
     expect(state.turns[0]!.args).toContain("--effort");
     expect(events.some(event => event.includes("route typed source requests"))).toBe(true);

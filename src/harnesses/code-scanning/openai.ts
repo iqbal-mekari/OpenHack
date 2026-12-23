@@ -27,6 +27,10 @@ export interface AgentOptions<T> {
   beforeRequest?: () => Promise<void>;
   onFinish?: (reason: "completed" | "tool_limit") => void;
 }
+/** A provider refused this request for good. It is never retried as a rate limit, whatever its message says. */
+export class ProviderRefusalError extends Error {}
+/** A provider's fixed allowance is used up. Waiting does not help: the scan stops as partial and continues on resume. */
+export class AllowanceExhaustedError extends ProviderRefusalError {}
 export interface AgentClient { run<T>(options: AgentOptions<T>): Promise<T> }
 
 /** Budget wording for a non-scan agent (`options.system` set); scans keep their own text. */

@@ -8,7 +8,7 @@ import { hunts } from "./prompts";
 import { planSource, segmentPrompt, orderedPaths, coverageSummary, segmentKey, sourcePriority } from "./coverage";
 import { buildSourceGraph } from "./source-graph";
 import { Store } from "./store";
-import type { AgentClient, ReasoningEffort } from "./openai";
+import { AllowanceExhaustedError, ProviderRefusalError, type AgentClient, type ReasoningEffort } from "./openai";
 
 export const fingerprint = (f: Candidate) => createHash("sha256").update(`${f.file}\0${f.cwe}\0${f.evidence.replace(/\s+/g, " ").trim()}`).digest("hex").slice(0, 12);
 /** Nested excerpts of the same weakness/location are one candidate, not one per hunter. */
@@ -126,7 +126,7 @@ export interface ScanLimits {
   retryDelayMs?: number;
 }
 
-const isRateLimit = (error: unknown) => /rate.?limit|too many requests|\b429\b|quota exceeded/i.test(error instanceof Error ? error.message : String(error));
+export const isRateLimit = (error: unknown) => !(error instanceof ProviderRefusalError) && /rate.?limit|too many requests|\b429\b|quota exceeded/i.test(error instanceof Error ? error.message : String(error));
 const pause = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => {
   const timer = setTimeout(resolve, ms);
   signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
@@ -395,7 +395,7 @@ export async function scan(options: { report: Report; store: Store; client: Agen
                 ? { status: "written", language: proof.language, script: proof.script, prerequisites: proof.prerequisites, expected: proof.expected, ...(pocWarnings(proof.script).length ? { warnings: pocWarnings(proof.script) } : {}) }
                 : { status: "unavailable", reason: proof.reason.trim() || "This finding cannot be shown with a short script." };
             } catch (error) {
-              if (taskSignal.aborted || isRateLimit(error)) throw error;
+              if (taskSignal.aborted || isRateLimit(error) || error instanceof AllowanceExhaustedError) throw error;
               // The finding stands without it; the provider's error may quote source, so it is not kept.
               candidate.poc = { status: "unavailable", reason: "The model did not return a usable proof of concept." };
             }
@@ -473,6 +473,11 @@ export async function scan(options: { report: Report; store: Store; client: Agen
           slots = Math.max(1, Math.floor(slots / 2)); calm = 0;
           resumeAt = Math.max(resumeAt, Date.now() + (limits.retryDelayMs ?? 20_000) * (retries + 1));
           event(task.id, `The provider is rate-limiting. Retrying shortly with ${slots === 1 ? "1 agent" : `${slots} agents`} at once.`, "warning");
+        } else if (!taskSignal.aborted && error instanceof AllowanceExhaustedError) {
+          // The provider's allowance is spent: start nothing more; this task runs again on resume.
+          allowance ??= error;
+          task.state = "queued";
+          event(task.id, `${error.message} This task continues when the scan is resumed.`, "warning");
         } else {
           task.state = taskSignal.aborted ? "queued" : "failed";
           event(task.id, !taskSignal.aborted ? (error instanceof Error ? error.message : "Agent failed.")
@@ -486,13 +491,14 @@ export async function scan(options: { report: Report; store: Store; client: Agen
     };
     const active = new Set<Promise<void>>();
     let fatal: unknown;
+    let allowance: AllowanceExhaustedError | undefined;
     const priority = { planner: 3, judge: 2, advocate: 1, validator: 1, proof: 1, research: 0 };
     try {
       while (!signal.aborted && !fatal) {
         await control.wait(signal);
         const queue = execution.tasks.filter(t => t.state === "queued").sort((a, b) => priority[b.role] - priority[a.role] ||
           (a.role === "research" && b.role === "research" ? Math.min(...a.scope.map(sourcePriority)) - Math.min(...b.scope.map(sourcePriority)) : 0));
-        while (queue.length && active.size < slots && !spendStop && Date.now() >= resumeAt && !signal.aborted && !control.paused) {
+        while (queue.length && active.size < slots && !spendStop && !allowance && Date.now() >= resumeAt && !signal.aborted && !control.paused) {
           // Keep discovery moving instead of letting review work consume every freed slot.
           const hunters = execution.tasks.filter(t => t.role === "research" && t.state === "running").length;
           const reserve = slots > 1 ? Math.min(Math.max(2, Math.floor(slots / 2)), slots - 1) : 1;
@@ -519,6 +525,11 @@ export async function scan(options: { report: Report; store: Store; client: Agen
       report.phase = "Paused · spend limit reached";
       report.error = `Paused at this scan's $${limits.spendUsd} spend limit. Resume to continue from where it stopped.`;
       event("coordinator", report.error, "warning");
+    } else if (unfinished && allowance) {
+      report.state = "partial";
+      report.phase = "Stopped · provider allowance used up";
+      report.error = `${allowance.message} Resume to continue from where it stopped.`;
+      event("coordinator", report.error, "warning");
     } else if (unfinished) {
       report.state = hasReviewResults(report) ? "partial" : "failed";
       report.phase = report.state === "partial" ? "Review finished · some agents failed" : "Scan needs attention";
@@ -529,21 +540,23 @@ export async function scan(options: { report: Report; store: Store; client: Agen
       event("coordinator", report.error, "warning");
     } else {
       report.phase = "Comparing findings";
+      let comparisonAllowance: AllowanceExhaustedError | undefined;
       const groups = await compareFindings(report.findings, client, {
         signal, beforeRequest: async () => { if (spendStop) throw new Error("the spend limit was reached"); await control.wait(signal); },
         onEvent: message => event("coordinator", message),
         onUsage: (input, output, cached = 0) => {
           report.usage.input += input; report.usage.output += output; report.usage.requests++; execution.cached += cached; charge(input, output, cached);
         },
-      }).catch(() => {
+      }).catch(error => {
         signal.throwIfAborted();
+        if (error instanceof AllowanceExhaustedError) comparisonAllowance = error;
         event("coordinator", "Finding comparison was unavailable. Individual reports were retained.", "warning");
         return undefined;
       });
       signal.throwIfAborted();
       if (!groups) {
         report.state = "partial"; report.phase = "Finding comparison incomplete";
-        report.error = "Source review finished. Resume to retry the final duplicate comparison.";
+        report.error = `${comparisonAllowance ? `${comparisonAllowance.message} ` : ""}Source review finished. Resume to retry the final duplicate comparison.`;
         return report;
       }
       const before = report.findings.length;

@@ -51,7 +51,7 @@ export interface DashboardOptions {
   devOrigins?: readonly string[];
   /** Opens the native folder chooser; tests inject a fake. Defaults to the operating system dialog. */
   pickDirectory?: FolderPicker;
-  lifecycle?: { home: string; instanceId: string; token: string; activeScans: () => number; shutdown: () => Promise<void> };
+  lifecycle?: { home: string; instanceId: string; token: string; activeScans: () => number; shutdown: () => Promise<void>; claudeGateway?: string };
   /** Checks for and installs new versions; absent where the dashboard is embedded in a test. */
   updater?: Pick<Updater, "view" | "install" | "busy">;
 }
@@ -138,7 +138,7 @@ export function startDashboard(options: DashboardOptions): Bun.Server<void> {
         const method = request.method;
         if (path === "/api/health" && method === "GET") {
           const home = options.lifecycle?.home ?? (await workspace.getSettings()).home;
-          return json({ app: "openhack", version, home, ...(options.lifecycle ? {instanceId: options.lifecycle.instanceId, activeScans: options.lifecycle.activeScans()} : {}) });
+          return json({ app: "openhack", version, home, ...(options.lifecycle ? {instanceId: options.lifecycle.instanceId, activeScans: options.lifecycle.activeScans(), claudeGateway: options.lifecycle.claudeGateway ?? "off"} : {}) });
         }
         // An update ends with a restart, which would stop anything started in the meantime.
         if (options.updater?.busy && method !== "GET" && path !== "/api/shutdown" && !path.startsWith("/api/update")) throw new HttpError(409, "OpenHack is updating. Try again when it has restarted.");

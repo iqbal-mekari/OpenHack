@@ -13,19 +13,30 @@ import { openBrowser } from "./browser";
 import { safe } from "./display";
 import { Updater } from "../core/updates";
 import { reportVersion } from "../core/telemetry";
+import { gatewaySetting } from "../providers/claude-gateway";
 
 const runtimeSchema = z.object({
   version: z.literal(1), home: z.string(), port: z.number().int(), pid: z.number().int().positive(),
   instanceId: z.string().uuid(), token: z.string().regex(/^[a-f0-9]{64}$/),
 }).strict();
 type Runtime = z.infer<typeof runtimeSchema>;
-const healthSchema = z.object({ app: z.literal("openhack"), home: z.string(), instanceId: z.string().optional(), activeScans: z.number().int().nonnegative().optional() });
+const healthSchema = z.object({ app: z.literal("openhack"), home: z.string(), instanceId: z.string().optional(), activeScans: z.number().int().nonnegative().optional(), claudeGateway: z.string().max(300).optional() });
 
 export interface DashboardStatus {
   state: "stopped" | "running" | "unmanaged" | "occupied";
   url: string;
   activeScans: number;
   detail?: string;
+  /** The host Claude gateway setting the running dashboard started with: "off", its address, or "invalid". */
+  claudeGateway?: string;
+}
+
+const describeGateway = (setting: string) => setting === "off" ? "without the host Claude gateway" : setting === "invalid" ? "with an invalid host Claude gateway setting" : `with the host Claude gateway at ${safe(setting)}`;
+/** A running dashboard keeps the gateway setting it started with, so reusing one started with another setting is refused. */
+function requireSameGateway(status: DashboardStatus, port: number): void {
+  const running = status.claudeGateway ?? "off", wanted = gatewaySetting();
+  if (running === wanted) return;
+  throw new Error(`A dashboard is already running at ${status.url} ${describeGateway(running)}, but this command runs ${describeGateway(wanted)}. Stop it with openhack dashboard stop --port ${port}, then start it again.`);
 }
 
 function checkedPort(port: number): number { return z.number().int().min(1).max(65535).parse(port); }
@@ -91,8 +102,9 @@ export async function getDashboardStatus(workspace: Pick<LocalWorkspace, "home">
   if (!current || current.home !== workspace.home) return { state: "occupied", url, activeScans: 0, detail: "This port belongs to another service or another OpenHack data directory." };
   const runtime = await readRuntime(workspace.home, port);
   const activeScans = current.activeScans ?? 0;
-  if (runtime && runtime.instanceId === current.instanceId && processAlive(runtime.pid)) return { state: "running", url, activeScans };
-  return { state: "unmanaged", url, activeScans, detail: "This dashboard was started without local lifecycle controls. Stop it in its original terminal." };
+  const claudeGateway = current.claudeGateway ?? "off";
+  if (runtime && runtime.instanceId === current.instanceId && processAlive(runtime.pid)) return { state: "running", url, activeScans, claudeGateway };
+  return { state: "unmanaged", url, activeScans, claudeGateway, detail: "This dashboard was started without local lifecycle controls. Stop it in its original terminal." };
 }
 
 /** Opens only an identified OpenHack dashboard belonging to this data directory. */
@@ -168,7 +180,7 @@ export async function runDashboard(workspace: LocalWorkspace, port: number, noOp
   await privateDirectory(workspace.home);
   try {
     await withRuntimeLock(workspace.home, port, async () => {
-      server = startDashboard({ workspace, port, updater, lifecycle: { home: workspace.home, instanceId: runtime.instanceId, token: runtime.token, activeScans: () => workspace.activeScanCount, shutdown: stop } });
+      server = startDashboard({ workspace, port, updater, lifecycle: { home: workspace.home, instanceId: runtime.instanceId, token: runtime.token, activeScans: () => workspace.activeScanCount, shutdown: stop, claudeGateway: gatewaySetting() } });
       try { await atomicJson(runtimePath(workspace.home, port), runtime); }
       catch (error) {
         try { await workspace.shutdown(); } finally { await server.stop(true); }
@@ -179,6 +191,7 @@ export async function runDashboard(workspace: LocalWorkspace, port: number, noOp
   catch (error) {
     const existing = await getDashboardStatus(workspace, port);
     if (existing.state !== "running" && existing.state !== "unmanaged") throw error;
+    requireSameGateway(existing, port);
     console.log(`OpenHack is already running at ${url}`);
     if (!noOpen) await openBrowser(url).catch(() => console.error(`Open ${url} in your browser.`));
     return undefined;
@@ -197,6 +210,7 @@ export async function startDashboardBackground(workspace: Pick<LocalWorkspace, "
   const startupTimeoutMs = z.number().int().min(100).max(60_000).parse(options.startupTimeoutMs ?? 15_000);
   const current = await getDashboardStatus(workspace, port);
   if (current.state === "running" || current.state === "unmanaged") {
+    requireSameGateway(current, port);
     if (options.open !== false) await openDashboard(workspace, port);
     return current;
   }

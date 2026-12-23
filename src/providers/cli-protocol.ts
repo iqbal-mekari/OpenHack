@@ -48,7 +48,7 @@ export function inspectEvent(provider: "codex" | "claude", line: string): void {
   }
 }
 /** Raised only after an isolated Claude invocation requests our exact typed source operations. */
-class ClaudeProtocolInterruption extends Error {
+export class ClaudeProtocolInterruption extends Error {
   private valid = true;
   get recoverable(): boolean { return this.valid; }
   invalidate(): void { this.valid = false; }

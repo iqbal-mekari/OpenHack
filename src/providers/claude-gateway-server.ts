@@ -1,11 +1,11 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { lstat, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { privateDirectory } from "../core/files";
+import { scanToolSet } from "../harnesses/code-scanning/tools";
 import { runCli, subscriptionEnvironment, type CliRunner } from "./cli-process";
-import { GATEWAY_DEFAULT_MODELS, GATEWAY_LIMITS, GATEWAY_STATUS_PATH, GATEWAY_TURN_PATH, gatewayModelAllowed, gatewayTurnSchema, type GatewayFrame, type GatewayStatus, type GatewayTurn } from "./claude-gateway";
+import { GATEWAY_BODY_LIMIT, GATEWAY_DEFAULT_MODELS, GATEWAY_STATUS_PATH, GATEWAY_TURN_PATH, TURNS_EXHAUSTED, gatewayModelAllowed, gatewayTurnProblem, gatewayTurnSchema, type GatewayFrame, type GatewayStatus, type GatewayTurn } from "./claude-gateway";
 import { claudeAuthStatusArgs, claudeTurnArgs } from "./subscription";
 
 /**
@@ -18,7 +18,7 @@ export interface GatewayOptions {
   token: string;
   port?: number;
   models?: readonly string[];
-  /** Turns allowed for the life of this gateway process. */
+  /** Turns allowed for the life of this gateway process. Only turns whose claude process started count. */
   maxRequests?: number;
   /** Turns run at once; later ones wait in order. */
   concurrency?: number;
@@ -28,43 +28,63 @@ export interface GatewayOptions {
   runner?: CliRunner;
   log?: (line: string) => void;
 }
-export interface GatewayServer { port: number; url: string; stop(): Promise<void>; remaining(): number }
+export interface GatewayServer {
+  port: number; url: string;
+  /** Refuses new turns, stops every claude process and waits until each has exited and its temporary folder is gone. */
+  stop(): Promise<void>;
+  remaining(): number;
+  /** Request bodies being read now; at most MAX_BODIES. */
+  readingBodies(): number;
+}
 
 export const GATEWAY_DEFAULTS = {port: 7869, maxRequests: 100, concurrency: 4, timeoutMs: 300_000, heartbeatMs: 5_000} as const;
+/** Bodies read at once, so unfinished uploads cannot hold memory for many turns. */
+const MAX_BODIES = 2;
+/** StructuredOutput, and the scanner's source operations, which the client may replay through its own snapshot. */
+const ALLOWED_TOOLS = new Set<string>(["StructuredOutput", ...scanToolSet.definitions.map(tool => tool.name)]);
 
-/** Reasons the gateway itself stopped a turn. Only these messages, and fixed ones, reach the client. */
-class GatewayStop extends Error {}
+/** The gateway refused what Claude Code did: the reason has already been sent, and nothing more is. */
+class GatewayRefusal extends Error {}
+/** The gateway stopped the process after sending on the event that requires it, as the local check would. */
+class GatewayHalt extends Error {}
+class Cancelled extends Error {}
 
 type Json = Record<string, unknown>;
 const record = (value: unknown): Json | undefined => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : undefined;
 const word = (value: unknown): string | undefined => typeof value === "string" ? (/^[a-z_]{1,64}$/.test(value) ? value : "other") : undefined;
 const count = (value: unknown): number => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+const contentOf = (event: Json): Json[] => { const content = record(event.message)?.content; return Array.isArray(content) ? content.map(item => record(item) ?? {}) : []; };
+const EVENT_TYPES = new Set(["system", "assistant", "user", "result", "rate_limit_event"]);
+const FAILED_RESULT = "Claude Code reported an error for this turn. The details stay on the host.";
 
 /**
- * Keeps only the fields cli-protocol.ts reads. Session IDs, working directories,
- * model names, account details, text and tool results stay on the host.
+ * Keeps only the fields cli-protocol.ts reads. Session IDs, working directories, model
+ * names, account details, text, tool results and the text of failed results stay on the host.
  */
 export function sanitizeClaudeEvent(event: Json): Json {
   const type = typeof event.type === "string" ? event.type : "";
   if (type === "system") {
     const subtype = word(event.subtype);
-    if (subtype === "init") return {type, subtype, tools: Array.isArray(event.tools) ? event.tools.filter(tool => tool === "StructuredOutput") : [], mcp_servers: []};
+    if (subtype === "init") return {
+      type, subtype,
+      ...(Array.isArray(event.tools) ? {tools: event.tools.map(tool => tool === "StructuredOutput" ? tool : "other")} : {}),
+      ...(Array.isArray(event.mcp_servers) ? {mcp_servers: event.mcp_servers.map(() => ({}))} : {}),
+    };
     return {type, ...(subtype ? {subtype} : {})};
   }
   if (type === "assistant" || type === "user") {
-    const content = record(event.message)?.content;
-    return {type, message: {content: Array.isArray(content) ? content.map(value => {
-      const item = record(value);
-      if (item?.type === "tool_use") return {type: "tool_use", id: typeof item.id === "string" ? item.id.slice(0, 200) : null, name: typeof item.name === "string" ? item.name.slice(0, 200) : null, input: item.input};
-      return {type: word(item?.type) ?? "other"};
-    }) : []}};
+    return {type, message: {content: contentOf(event).map(item => item.type === "tool_use" && typeof item.name === "string" && ALLOWED_TOOLS.has(item.name)
+      ? {type: "tool_use", id: typeof item.id === "string" ? item.id.slice(0, 200) : null, name: item.name, input: item.input}
+      : {type: word(item.type) ?? "other"})}};
   }
   if (type === "result") {
-    const usage = record(event.usage);
+    const usage = record(event.usage), failed = event.is_error === true || event.subtype !== "success";
     return {
       type, subtype: word(event.subtype) ?? "other", is_error: event.is_error === true,
-      ...(event.structured_output !== undefined ? {structured_output: event.structured_output} : {}),
-      ...(typeof event.result === "string" ? {result: event.result} : {}),
+      ...(failed ? {result: FAILED_RESULT} : {
+        ...(event.structured_output !== undefined ? {structured_output: event.structured_output} : {}),
+        ...(typeof event.result === "string" ? {result: event.result} : {}),
+      }),
       usage: {input_tokens: count(usage?.input_tokens), output_tokens: count(usage?.output_tokens), cache_creation_input_tokens: count(usage?.cache_creation_input_tokens), cache_read_input_tokens: count(usage?.cache_read_input_tokens)},
       permission_denials: Array.isArray(event.permission_denials) ? event.permission_denials.map(() => ({})) : [],
     };
@@ -74,28 +94,45 @@ export function sanitizeClaudeEvent(event: Json): Json {
   return {type: "unsupported"};
 }
 
+/** A tool use the gateway never sends on: any tool but StructuredOutput and the scanner's source operations, and any server or MCP tool use. */
+function forbiddenTool(event: Json): boolean {
+  return contentOf(event).some(item => typeof item.type === "string" && item.type.endsWith("tool_use") && (item.type !== "tool_use" || typeof item.name !== "string" || !ALLOWED_TOOLS.has(item.name)));
+}
+
 /**
- * Checks each Claude Code event before anything is sent on. Stops the turn when the
- * process reports a tool other than StructuredOutput, any MCP server, a hook, or output
- * before it has confirmed that configuration.
+ * Checks each Claude Code event before anything is sent on, and stops the process on every
+ * event the client's local check stops on: an unknown event, a hook, an init that shows any
+ * tool but StructuredOutput or any MCP server, output before that init, a line that is not an
+ * event, and a tool use other than StructuredOutput. Those events are sent on in sanitized form,
+ * so the client reaches the same verdict as a local turn. A forbidden tool use is never sent on:
+ * the gateway reports it as an error instead. After a stop, lines the process had already
+ * written are still checked and sent, so a later conflict reaches the client.
  */
-export function createGatewayMonitor(emit: (event: Json) => void): (line: string) => void {
-  let confirmed = false;
+export function createGatewayMonitor(send: (frame: GatewayFrame) => void): (line: string) => void {
+  let confirmed = false, halted = false, refused = false;
+  const halt = (error: Error) => { if (halted) return; halted = true; throw error; };
   return line => {
-    if (!line.trim()) return;
+    if (refused || !line.trim()) return;
     let event: Json | undefined;
     try { event = record(JSON.parse(line)); } catch { event = undefined; }
-    if (!event) throw new GatewayStop("Claude Code returned output that is not an event; the turn was stopped.");
-    if (event.type === "system" && typeof event.subtype === "string" && event.subtype.includes("hook")) throw new GatewayStop("Claude Code ran a hook; the turn was stopped.");
-    if (event.type === "system" && event.subtype === "init") {
-      const tools = event.tools, servers = event.mcp_servers;
-      if (!Array.isArray(tools) || tools.some(tool => tool !== "StructuredOutput")) throw new GatewayStop("Claude Code exposed a tool other than StructuredOutput; the turn was stopped.");
-      if (!Array.isArray(servers) || servers.length) throw new GatewayStop("Claude Code exposed an MCP server; the turn was stopped.");
-      confirmed = true;
-    } else if ((event.type === "assistant" || event.type === "result") && !confirmed) {
-      throw new GatewayStop("Claude Code did not confirm its isolated tool configuration; the turn was stopped.");
+    if (!event) { send({t: "invalid"}); halt(new GatewayHalt()); return; }
+    if (forbiddenTool(event)) {
+      refused = true;
+      send({t: "error", message: "Claude Code tried to use a tool other than StructuredOutput or a scanner source operation; the turn was stopped."});
+      halt(new GatewayRefusal());
+      return;
     }
-    emit(sanitizeClaudeEvent(event));
+    send({t: "event", event: sanitizeClaudeEvent(event)});
+    const type = String(event.type);
+    let stop = !EVENT_TYPES.has(type) || (type === "system" && typeof event.subtype === "string" && event.subtype.includes("hook"));
+    if (type === "system" && event.subtype === "init") {
+      const tools = event.tools, servers = event.mcp_servers;
+      if (Array.isArray(tools) && tools.length === 1 && tools[0] === "StructuredOutput" && Array.isArray(servers) && servers.length === 0) confirmed = true;
+      else stop = true;
+    }
+    if ((type === "assistant" || type === "result") && !confirmed) stop = true;
+    if (type === "assistant" && contentOf(event).some(item => item.type === "tool_use" && item.name !== "StructuredOutput")) stop = true;
+    if (stop) halt(new GatewayHalt());
   };
 }
 
@@ -105,10 +142,11 @@ function slots(limit: number) {
   const waiting: Array<() => void> = [];
   return {
     async acquire(signal: AbortSignal): Promise<void> {
+      signal.throwIfAborted();
       if (active < limit) { active++; return; }
       await new Promise<void>((resolve, reject) => {
         const ready = () => { signal.removeEventListener("abort", cancel); active++; resolve(); };
-        const cancel = () => { const index = waiting.indexOf(ready); if (index >= 0) waiting.splice(index, 1); reject(new GatewayStop("cancelled")); };
+        const cancel = () => { const index = waiting.indexOf(ready); if (index >= 0) waiting.splice(index, 1); reject(new Cancelled()); };
         waiting.push(ready);
         signal.addEventListener("abort", cancel, {once: true});
       });
@@ -118,16 +156,21 @@ function slots(limit: number) {
 }
 
 const digest = (value: string) => createHash("sha256").update(value).digest();
-const json = (status: number, body: unknown) => new Response(JSON.stringify(body), {status, headers: {"content-type": "application/json", "cache-control": "no-store"}});
+/** Marks every answer the gateway itself gives, so a client can tell it from a proxy's error page. */
+export const GATEWAY_HEADER = "x-openhack-gateway";
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), {status, headers: {"content-type": "application/json", "cache-control": "no-store", [GATEWAY_HEADER]: "1"}});
 const refuse = (status: number, error: string) => json(status, {error});
 const loginSchema = z.object({loggedIn: z.boolean().optional(), authMethod: z.string().optional(), apiProvider: z.string().optional()});
 const unsupportedFlags = /unexpected argument|unrecognized option|unknown (?:option|feature)|invalid value.*(?:flag|argument)/i;
+const CLAUDE_MISSING = "claude could not start. Install the official CLI and make it available on PATH.";
 /** runCli's own failure messages carry no paths or output; anything else is replaced. */
-const forwardable = new Set(["Subscription CLI request timed out.", "Subscription CLI output exceeded its limit.", "claude could not start. Install the official CLI and make it available on PATH."]);
+const forwardable = new Map([
+  ["Subscription CLI request timed out.", "The Claude Code turn timed out."],
+  ["Subscription CLI output exceeded its limit.", "Claude Code output exceeded its limit."],
+  [CLAUDE_MISSING, "Claude Code could not start on the host. Install it and make it available on PATH."],
+]);
 
 async function readBody(request: Request): Promise<string | undefined> {
-  const declared = Number(request.headers.get("content-length") ?? "0");
-  if (declared > GATEWAY_LIMITS.body) return undefined;
   if (!request.body) return "";
   const reader = request.body.getReader(), parts: Uint8Array[] = [];
   let size = 0;
@@ -135,7 +178,7 @@ async function readBody(request: Request): Promise<string | undefined> {
     const {done, value} = await reader.read();
     if (done) break;
     size += value.length;
-    if (size > GATEWAY_LIMITS.body) { await reader.cancel().catch(() => {}); return undefined; }
+    if (size > GATEWAY_BODY_LIMIT) { await reader.cancel().catch(() => {}); return undefined; }
     parts.push(value);
   }
   return Buffer.concat(parts).toString("utf8");
@@ -150,10 +193,17 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
   if (!/^[A-Za-z0-9_-]{32,256}$/.test(options.token)) throw new Error("The gateway token is not valid.");
   const runner = options.runner ?? runCli, log = options.log ?? (() => {});
   const expected = digest(options.token);
-  const queue = slots(concurrency);
-  const running = new Set<AbortController>();
-  let used = 0;
+  const queue = slots(concurrency), bodies = slots(MAX_BODIES);
+  const runs = new Set<AbortController>(), tasks = new Set<Promise<unknown>>();
+  const shutdown = new AbortController();
+  // used: turns whose claude process started. reserved: accepted turns that have not started yet.
+  // A turn is accepted only while used + reserved < maxRequests, so the total can never be passed.
+  let used = 0, reserved = 0, reading = 0, closing = false;
   let login: {expires: number; pending: Promise<{ready: boolean; message: string}>} | undefined;
+  const track = <T>(promise: Promise<T>): Promise<T> => { tasks.add(promise); void promise.catch(() => {}).finally(() => tasks.delete(promise)); return promise; };
+  const spent = () => used + reserved >= maxRequests;
+  // Not phrased or typed as a rate limit: the scanner retries those, and this does not clear by waiting.
+  const exhausted = () => json(403, {error: `This gateway has no turns left: it allows ${maxRequests} per run. Restart it on the host to allow more.`, code: TURNS_EXHAUSTED});
 
   const authorized = (request: Request) => {
     const header = request.headers.get("authorization") ?? "";
@@ -162,13 +212,13 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
     return timingSafeEqual(digest(token), expected) && token.length > 0;
   };
 
-  /** The gateway decides readiness: a Claude account login on the host. A missing plan name is accepted. */
+  /** The gateway decides readiness: a Claude account login on the host. A missing plan name is accepted. A failed check is not kept. */
   const readiness = () => {
     if (!login || login.expires < Date.now()) {
-      const pending = (async () => {
+      const pending = track((async () => {
         const directory = await mkdtemp(join(tmpdir(), "openhack-gateway-"));
         try {
-          const result = await runner({command: "claude", args: [...claudeAuthStatusArgs], cwd: directory, env: subscriptionEnvironment(), signal: AbortSignal.timeout(15_000), timeoutMs: 15_000});
+          const result = await runner({command: "claude", args: [...claudeAuthStatusArgs], cwd: directory, env: subscriptionEnvironment(), signal: AbortSignal.any([AbortSignal.timeout(15_000), shutdown.signal]), timeoutMs: 15_000});
           let parsed: unknown;
           try { parsed = JSON.parse(result.stdout); } catch { parsed = {}; }
           const status = loginSchema.safeParse(parsed);
@@ -176,20 +226,24 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
           return {ready, message: ready ? "Claude Code on the host is signed in with a Claude account." : "Claude Code on the host is not signed in with a Claude account. Run claude on the host and sign in."};
         } catch {
           return {ready: false, message: "Claude Code was not found or could not be reached on the host."};
-        } finally { await rm(directory, {recursive: true, force: true}); }
-      })();
-      login = {expires: Date.now() + 30_000, pending};
+        } finally { await rm(directory, {recursive: true, force: true}).catch(() => {}); }
+      })());
+      const entry = {expires: Date.now() + 30_000, pending};
+      login = entry;
+      void pending.then(state => { if (!state.ready && login === entry) login = undefined; });
     }
     return login.pending;
   };
 
-  /** A failed login check is not kept, so signing in on the host takes effect at once. */
-  const forgetLogin = () => { login = undefined; };
-
   const turn = async (request: Request): Promise<Response> => {
-    const type = request.headers.get("content-type") ?? "";
-    if (!/^application\/json\b/i.test(type)) return refuse(415, "Send the turn as application/json.");
-    const text = await readBody(request);
+    if (closing) return refuse(503, "The gateway is shutting down.");
+    if (!/^application\/json\b/i.test(request.headers.get("content-type") ?? "")) return refuse(415, "Send the turn as application/json.");
+    if (spent()) return exhausted();
+    if (Number(request.headers.get("content-length") ?? "0") > GATEWAY_BODY_LIMIT) return refuse(413, "The turn is larger than the gateway accepts.");
+    let text: string | undefined;
+    try { await bodies.acquire(request.signal); } catch { return refuse(400, "The client went away."); }
+    reading++;
+    try { text = await readBody(request); } catch { text = ""; } finally { reading--; bodies.release(); }
     if (text === undefined) return refuse(413, "The turn is larger than the gateway accepts.");
     let body: unknown;
     try { body = JSON.parse(text); } catch { return refuse(400, "The turn is not valid JSON."); }
@@ -201,68 +255,82 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
       return refuse(400, `The turn is missing a field or has one of the wrong type (${[...new Set(issues.map(issue => String(issue.path[0] ?? "body")))].slice(0, 5).join(", ")}).`);
     }
     const value: GatewayTurn = parsed.data;
+    const problem = gatewayTurnProblem(value);
+    if (problem) return refuse(problem.status, problem.message);
     if (value.system.startsWith("-")) return refuse(400, "The system prompt may not start with a dash.");
     if (!gatewayModelAllowed(value.model, models)) return refuse(400, `This gateway does not allow that model. Allowed: ${models.join(", ")}, or their claude-<name>-<version> IDs.`);
     try { if (!record(JSON.parse(value.schema))) throw new Error(); } catch { return refuse(400, "The schema must be a JSON object."); }
-    // Not phrased as a rate limit: the scanner retries those, and this does not clear by waiting.
-    if (used >= maxRequests) return refuse(403, `This gateway has used all ${maxRequests} turns it allows per run. Restart it on the host to allow more.`);
-    used++;
-    const number = used;
-    const state = await readiness();
-    if (!state.ready) { used--; forgetLogin(); return refuse(503, state.message); }
-
+    if (closing) return refuse(503, "The gateway is shutting down.");
+    if (spent()) return exhausted();
+    reserved++;
+    let held = true;
+    const release = () => { if (held) { held = false; reserved--; } };
     const run = new AbortController();
+    runs.add(run);
     const abort = () => run.abort();
     request.signal.addEventListener("abort", abort, {once: true});
+    if (request.signal.aborted || shutdown.signal.aborted) run.abort();
+    const forget = () => { release(); runs.delete(run); request.signal.removeEventListener("abort", abort); };
+    const state = await readiness();
+    if (run.signal.aborted || closing) { forget(); return refuse(503, closing ? "The gateway is shutting down." : "The turn was cancelled."); }
+    if (!state.ready) { forget(); return refuse(503, state.message); }
+
     let output: ReadableStreamDefaultController<Uint8Array> | undefined, closed = false;
     const encoder = new TextEncoder();
-    const send = (frame: GatewayFrame) => { if (closed || !output) return; try { output.enqueue(encoder.encode(`${JSON.stringify(frame)}\n`)); } catch { closed = true; } };
+    // Server-sent events: proxies pass text/event-stream on at once, where they may hold other streams back.
+    const send = (frame: GatewayFrame) => { if (closed || !output) return; try { output.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`)); } catch { closed = true; } };
     const finish = () => { if (closed) return; closed = true; try { output?.close(); } catch { /* Already closed by the client. */ } };
     const stream = new ReadableStream<Uint8Array>({
       start(controller) { output = controller; },
       // The client went away: stop the host process.
       cancel() { closed = true; run.abort(); },
     });
-    void (async () => {
+    track((async () => {
       const heartbeat = setInterval(() => send({t: "heartbeat"}), heartbeatMs);
       send({t: "heartbeat"});
-      let started = false, directory: string | undefined, stopped = false;
+      let slot = false, charged = false, directory: string | undefined;
       try {
         await queue.acquire(run.signal);
-        started = true;
-        running.add(run);
+        slot = true;
+        run.signal.throwIfAborted();
+        try { directory = await mkdtemp(join(tmpdir(), "openhack-gateway-")); }
+        catch { send({t: "error", message: "The gateway could not create a temporary folder on the host."}); return; }
+        run.signal.throwIfAborted();
+        // Charged only now, as the claude process is about to start.
+        release(); used++; charged = true;
+        const number = used;
         log(`Turn ${number} of ${maxRequests} started (${value.model}).`);
-        directory = await mkdtemp(join(tmpdir(), "openhack-gateway-"));
-        const monitor = createGatewayMonitor(event => send({t: "event", event}));
+        const monitor = createGatewayMonitor(send);
         const result = await runner({
           command: "claude", args: claudeTurnArgs({system: value.system, schema: value.schema, model: value.model, ...(value.effort ? {effort: value.effort} : {})}),
-          cwd: directory, input: value.prompt, env: subscriptionEnvironment(), signal: run.signal, timeoutMs,
-          onStdoutLine: line => { if (stopped) return; try { monitor(line); } catch (error) { stopped = true; throw error; } },
+          cwd: directory, input: value.prompt, env: subscriptionEnvironment(), signal: run.signal, timeoutMs, onStdoutLine: monitor,
         });
         send({t: "exit", code: result.exitCode, unsupportedFlags: result.exitCode !== 0 && unsupportedFlags.test(result.stderr)});
         log(`Turn ${number} finished (exit ${result.exitCode}).`);
       } catch (error) {
-        if (!started) { used--; return; }
-        const message = error instanceof GatewayStop ? error.message
-          : error instanceof Error && forwardable.has(error.message) ? error.message.replace("Subscription CLI request", "The Claude Code turn").replace("Subscription CLI output", "Claude Code output")
+        if (error instanceof GatewayHalt) { send({t: "stopped"}); log("A turn was stopped on an event the client checks."); return; }
+        if (error instanceof GatewayRefusal) { log("A turn was stopped: Claude Code used a tool that is not allowed."); return; }
+        // A claude that could not start never ran, so the turn is not charged.
+        if (charged && error instanceof Error && error.message === CLAUDE_MISSING) { used--; charged = false; }
+        const message = error instanceof Error && forwardable.has(error.message) ? forwardable.get(error.message)!
           : run.signal.aborted ? "The turn was cancelled." : "Claude Code stopped unexpectedly.";
         send({t: "error", message});
-        log(`Turn ${number} stopped: ${message}`);
+        if (charged || !run.signal.aborted) log(`A turn stopped: ${message}`);
       } finally {
         clearInterval(heartbeat);
-        request.signal.removeEventListener("abort", abort);
-        running.delete(run);
-        if (started) queue.release();
+        forget();
+        if (slot) queue.release();
         if (directory) await rm(directory, {recursive: true, force: true}).catch(() => {});
         finish();
       }
-    })();
-    return new Response(stream, {status: 200, headers: {"content-type": "application/x-ndjson", "cache-control": "no-store", "x-content-type-options": "nosniff"}});
+    })());
+    return new Response(stream, {status: 200, headers: {"content-type": "text/event-stream", "cache-control": "no-cache, no-store, no-transform", "x-accel-buffering": "no", "x-content-type-options": "nosniff", [GATEWAY_HEADER]: "1"}});
   };
+
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: options.port ?? GATEWAY_DEFAULTS.port,
-    maxRequestBodySize: GATEWAY_LIMITS.body,
+    maxRequestBodySize: GATEWAY_BODY_LIMIT,
     idleTimeout: 120,
     async fetch(request) {
       // Browsers send Origin; this gateway serves only OpenHack clients, never web pages.
@@ -271,8 +339,7 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
       const path = new URL(request.url).pathname;
       if (path === GATEWAY_STATUS_PATH && request.method === "GET") {
         const state = await readiness();
-        if (!state.ready) forgetLogin();
-        const status: GatewayStatus = {ready: state.ready, message: state.message, models, remaining: Math.max(0, maxRequests - used)};
+        const status: GatewayStatus = {ready: state.ready, message: state.message, models, remaining: Math.max(0, maxRequests - used - reserved)};
         return json(200, status);
       }
       if (path === GATEWAY_TURN_PATH && request.method === "POST") return turn(request);
@@ -281,21 +348,45 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
     error() { return refuse(500, "The gateway could not handle the request."); },
   });
   const port = server.port ?? options.port ?? GATEWAY_DEFAULTS.port;
+  let stopping: Promise<void> | undefined;
   return {
     port, url: `http://127.0.0.1:${port}`,
-    remaining: () => Math.max(0, maxRequests - used),
-    async stop() { for (const run of running) run.abort(); await server.stop(true); },
+    remaining: () => Math.max(0, maxRequests - used - reserved),
+    readingBodies: () => reading,
+    stop() {
+      stopping ??= (async () => {
+        closing = true;
+        shutdown.abort();
+        for (const run of runs) run.abort();
+        // runCli settles only after the process group has exited, escalating to SIGKILL; each task then removes its folder.
+        while (tasks.size) await Promise.allSettled([...tasks]);
+        await server.stop(true);
+      })();
+      return stopping;
+    },
   };
 }
 
 const TOKEN_BYTES = 32;
 /**
  * Reads the gateway token from an owner-only file, creating it when missing or when
- * `rotate` is set. Refuses a file others can read or one that is a link. The token is
- * returned to the caller and never printed.
+ * `rotate` is set. Refuses a file others can read or one that is a link. A missing folder
+ * is created owner-only; an existing one is left as it is. The token is never printed.
  */
 export async function gatewayToken(path: string, options: {rotate?: boolean} = {}): Promise<{token: string; created: boolean}> {
-  await privateDirectory(dirname(path));
+  const {token, created, save} = await prepareGatewayToken(path, options);
+  await save();
+  return {token, created};
+}
+/**
+ * As gatewayToken, but a new token is written only when save() is called, so a gateway that
+ * fails to start (the port is taken) never replaces the token a running gateway uses.
+ */
+export async function prepareGatewayToken(path: string, options: {rotate?: boolean} = {}): Promise<{token: string; created: boolean; save(): Promise<void>}> {
+  const folder = dirname(path);
+  const parent = await lstat(folder).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
+  if (!parent) await mkdir(folder, {recursive: true, mode: 0o700});
+  else if (!parent.isDirectory() || parent.isSymbolicLink()) throw new Error(`The gateway token folder must be a real directory: ${folder}`);
   const info = await lstat(path).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
   if (info && !options.rotate) {
     if (!info.isFile() || info.isSymbolicLink()) throw new Error(`The gateway token file must be a regular file: ${path}`);
@@ -305,11 +396,12 @@ export async function gatewayToken(path: string, options: {rotate?: boolean} = {
     }
     const token = (await readFile(path, "utf8")).trim();
     if (!/^[A-Za-z0-9_-]{32,256}$/.test(token)) throw new Error(`The gateway token file does not hold a valid token. Start the gateway with --new-token: ${path}`);
-    return {token, created: false};
+    return {token, created: false, save: async () => {}};
   }
   const token = randomBytes(TOKEN_BYTES).toString("base64url");
-  const temporary = `${path}.${process.pid}.tmp`;
-  await writeFile(temporary, `${token}\n`, {mode: 0o600, flag: "wx"});
-  await rename(temporary, path);
-  return {token, created: true};
+  return {token, created: true, async save() {
+    const temporary = `${path}.${process.pid}.tmp`;
+    await writeFile(temporary, `${token}\n`, {mode: 0o600, flag: "wx"});
+    await rename(temporary, path);
+  }};
 }
