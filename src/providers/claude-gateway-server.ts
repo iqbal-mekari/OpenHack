@@ -215,9 +215,12 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
   /** The gateway decides readiness: a Claude account login on the host. A missing plan name is accepted. A failed check is not kept. */
   const readiness = () => {
     if (!login || login.expires < Date.now()) {
+      // Always resolves: a failure of any kind is "not ready", which is never kept.
       const pending = track((async () => {
-        const directory = await mkdtemp(join(tmpdir(), "openhack-gateway-"));
+        let directory: string | undefined;
         try {
+          try { directory = await mkdtemp(join(tmpdir(), "openhack-gateway-")); }
+          catch { return {ready: false, message: "The gateway could not create a temporary folder on the host."}; }
           const result = await runner({command: "claude", args: [...claudeAuthStatusArgs], cwd: directory, env: subscriptionEnvironment(), signal: AbortSignal.any([AbortSignal.timeout(15_000), shutdown.signal]), timeoutMs: 15_000});
           let parsed: unknown;
           try { parsed = JSON.parse(result.stdout); } catch { parsed = {}; }
@@ -226,7 +229,7 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
           return {ready, message: ready ? "Claude Code on the host is signed in with a Claude account." : "Claude Code on the host is not signed in with a Claude account. Run claude on the host and sign in."};
         } catch {
           return {ready: false, message: "Claude Code was not found or could not be reached on the host."};
-        } finally { await rm(directory, {recursive: true, force: true}).catch(() => {}); }
+        } finally { if (directory) await rm(directory, {recursive: true, force: true}).catch(() => {}); }
       })());
       const entry = {expires: Date.now() + 30_000, pending};
       login = entry;
@@ -271,6 +274,12 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
     request.signal.addEventListener("abort", abort, {once: true});
     if (request.signal.aborted || shutdown.signal.aborted) run.abort();
     const forget = () => { release(); runs.delete(run); request.signal.removeEventListener("abort", abort); };
+    // Anything unexpected between reserving and streaming gives the reservation back.
+    try { return await respond(request, value, run, release, forget); } catch (error) { forget(); throw error; }
+  };
+
+  /** The login check, then the turn's event stream. release gives back the reservation; forget also drops the run. */
+  const respond = async (request: Request, value: GatewayTurn, run: AbortController, release: () => void, forget: () => void): Promise<Response> => {
     const state = await readiness();
     if (run.signal.aborted || closing) { forget(); return refuse(503, closing ? "The gateway is shutting down." : "The turn was cancelled."); }
     if (!state.ready) { forget(); return refuse(503, state.message); }

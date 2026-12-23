@@ -390,6 +390,20 @@ describe("7-9, 15. readiness, models and charging", () => {
     expect(state.turns).toHaveLength(0);
   });
 
+  test("9. a temporary folder unavailable during the login check loses no reservation and is not cached", async () => {
+    const state = fake([cliLike([INIT, result(envelope({summary: "x"}))])]);
+    const {server, config} = gateway(state, {maxRequests: 3});
+    process.env.TMPDIR = "/nonexistent-openhack-test-folder";
+    const first = await runGatewayTurn(config, turn(), {signal: new AbortController().signal, onStdoutLine() {}}).catch(failure => failure as Error);
+    expect(first).toBeInstanceOf(Error);
+    process.env.TMPDIR = saved.TMPDIR ?? tmpdir();
+    expect(server.remaining()).toBe(3);
+    const answer = await runGatewayTurn(config, turn(), {signal: new AbortController().signal, onStdoutLine() {}});
+    expect(answer.exitCode).toBe(0);
+    expect(state.turns).toHaveLength(1);
+    expect(server.remaining()).toBe(2);
+  });
+
   test("9. a failed login check is not cached", async () => {
     let signedIn = false;
     const server = startClaudeGateway({token: TOKEN, port: 0, heartbeatMs: 50, runner: async request => request.args.includes("auth")
