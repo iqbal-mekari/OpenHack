@@ -5,7 +5,7 @@ import type { PentestFindingRecord, PentestResponse, PentestRunDetail, PentestRu
 import { providerLabel, type ProviderRef } from "../../../src/shared/providers";
 import { errorMessage, request } from "../api";
 import { routeHash } from "../App";
-import { RunStatus, money, runDuration } from "../pages/pentests/parts";
+import { RunStatus, findingsText, money, noFindingsText, runDuration } from "../pages/pentests/parts";
 import { isGatewayRun } from "../pages/pentests/gateway";
 import { FindingDetail, isPentestFinding, type InboxFinding } from "./FindingsInbox";
 import { PentestFindingDetail } from "./PentestFindingDetail";
@@ -212,16 +212,16 @@ function PentestView({ pentestId, findings, onOpen }: { pentestId: string; findi
       ]} />
       <section className="sheet-section">
         <h3>Findings <span className="muted">{own.length}</span></h3>
-        {own.length === 0 ? <p className="muted">{runs.length ? "No findings in the latest run." : "Not run yet."}</p>
+        {own.length === 0 ? <p className="muted">{runs[0] ? noFindingsText("No findings in the latest run.", runs[0]) : "Not run yet."}</p>
           : own.map((finding) => <SheetRow key={finding.key} severity={finding.severity} title={finding.title} meta={finding.endpoint} onClick={() => onOpen({ kind: "finding", key: finding.key })} />)}
       </section>
       <section className="sheet-section">
         <h3>Runs <span className="muted">{runs.length}</span></h3>
         {runs.length === 0 ? <p className="muted">No runs yet.</p> : runs.map((run) => (
           <button key={run.id} type="button" className="sheet-row" onClick={() => onOpen({ kind: "run", pentestId: pentest.id, runId: run.id })}>
-            <RunStatus state={run.state} paused={run.paused} />
+            <RunStatus state={run.state} paused={run.paused} coverage={run.coverage} />
             <span className="sheet-row-title">{dateTime(run.startedAt)}</span>
-            <span className="sheet-row-meta">{run.findings} finding{run.findings === 1 ? "" : "s"} · {runDuration(run.startedAt, run.finishedAt)}</span>
+            <span className="sheet-row-meta">{findingsText(run)} · {runDuration(run.startedAt, run.finishedAt)}</span>
           </button>
         ))}
       </section>
@@ -240,7 +240,7 @@ function RunView({ pentestId, runId, findings, onOpen }: { pentestId: string; ru
     <div className="sheet-view">
       <div className="sheet-view-head"><h2 className="sheet-view-title">Run of {dateTime(run.startedAt)}</h2></div>
       <Facts items={[
-        ["Status", <RunStatus key="s" state={run.state} paused={run.paused} />],
+        ["Status", <RunStatus key="s" state={run.state} paused={run.paused} coverage={run.coverage} />],
         ["Phase", run.phase],
         ["Model", `${run.provider ? `${run.provider} · ` : ""}${run.model}`],
         ["Duration", runDuration(run.startedAt, run.finishedAt)],
@@ -251,7 +251,7 @@ function RunView({ pentestId, runId, findings, onOpen }: { pentestId: string; ru
       <section className="sheet-section">
         <h3>Findings <span className="muted">{reported.length}</span></h3>
         {run.state === "running" || run.state === "queued" ? <p className="muted">Findings appear when the run finishes.</p>
-          : reported.length === 0 ? <p className="muted">No findings.</p>
+          : reported.length === 0 ? <p className="muted">{noFindingsText("No findings.", run)}</p>
           : reported.map((finding) => {
             const key = `${pentestId}:${runId}:${finding.id}`;
             return <SheetRow key={key} severity={finding.severity} title={finding.title} meta={finding.endpoint} onClick={listed.has(key) ? () => onOpen({ kind: "finding", key }) : undefined} />;
