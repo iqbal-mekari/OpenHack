@@ -6,6 +6,7 @@ import { providerLabel, type ProviderRef } from "../../../src/shared/providers";
 import { errorMessage, request } from "../api";
 import { routeHash } from "../App";
 import { RunStatus, money, runDuration } from "../pages/pentests/parts";
+import { isGatewayRun } from "../pages/pentests/gateway";
 import { FindingDetail, isPentestFinding, type InboxFinding } from "./FindingsInbox";
 import { PentestFindingDetail } from "./PentestFindingDetail";
 import { ArrowLeft, ArrowUpRight, X } from "./nucleo-icons";
@@ -243,7 +244,7 @@ function RunView({ pentestId, runId, findings, onOpen }: { pentestId: string; ru
         ["Phase", run.phase],
         ["Model", `${run.provider ? `${run.provider} · ` : ""}${run.model}`],
         ["Duration", runDuration(run.startedAt, run.finishedAt)],
-        ...(run.costUnknown ? [["Cost", "Unknown: no published model price"] as [string, ReactNode]]
+        ...(run.costUnknown ? [["Cost", isGatewayRun(run) ? "No dollar price on a Claude subscription" : "Unknown: no published model price"] as [string, ReactNode]]
           : run.estimatedCostUsd !== undefined ? [["Cost", money(run.estimatedCostUsd)] as [string, ReactNode]] : []),
       ]} />
       <ErrorBanner message={run.error ?? null} />

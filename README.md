@@ -99,7 +99,7 @@ openhack scan /path/to/project --provider morph
 
 A custom endpoint is set up in **Settings · Provider**: its name, base URL (usually ending in `/v1`), API (Chat Completions for most gateways and model servers, Responses for OpenAI and Azure OpenAI), and how it takes its key. It works with gateways such as OpenRouter or LiteLLM and with model servers on your machine such as vLLM, Ollama or LM Studio. When the endpoint cannot list its models, type the model ID in Settings; scans and the assistant refuse to use an endpoint that has no model and say so. Scans need a model that supports tool calling.
 
-Source scans work with every provider above. Pentests need OpenAI, Morph, or an OpenAI-compatible endpoint (hosted or custom); a Codex or Claude Code subscription cannot run a pentest yet.
+Source scans work with every provider above. Pentests need OpenAI, Morph, an OpenAI-compatible endpoint (hosted or custom), or Claude Code through the [host gateway](#claude-code-from-a-sandbox-host-gateway). A Codex subscription, or a Claude Code login used without the gateway, cannot run a pentest yet.
 
 For existing subscriptions:
 
@@ -144,16 +144,16 @@ export OPENHACK_CLAUDE_GATEWAY_TOKEN='<contents of the token file>'
 openhack scan /path/to/project --claude-code
 ```
 
-While these variables are set, Claude Code through the gateway is the only provider: every other provider, the Codex and local Claude Code CLIs, API key checks and pentests are refused with a message that says so. If either variable is set and the configuration is invalid or incomplete, OpenHack stops with an error instead of using another provider. A model the gateway does not allow is refused before a scan is created.
+While these variables are set, Claude Code through the gateway is the only provider, for scans and for pentests: every other provider, the Codex and local Claude Code CLIs and API key checks are refused with a message that says so. If either variable is set and the configuration is invalid or incomplete, OpenHack stops with an error instead of using another provider. A model the gateway does not allow is refused before a scan is created. Pentests through the gateway differ in a few ways; see [Pentests on Claude Code](#pentests-on-claude-code).
 
 - The address must use `http://` and point at this machine (`localhost`, `127.0.0.1`, `[::1]`) or at `host.docker.internal`.
 - The gateway and proxy settings must come from the environment OpenHack starts with. Bun loads `.env` files from the folder a process starts in, so if a `.env` file there sets `OPENHACK_CLAUDE_GATEWAY_URL`, `OPENHACK_CLAUDE_GATEWAY_TOKEN`, `HTTP_PROXY` or `NO_PROXY` (in either case), gateway mode stops with an error naming the file. Start OpenHack from another folder. `.env` files still work as before for the other providers.
-- The client reaches the gateway through `http_proxy`/`HTTP_PROXY` when set (the lower-case one wins, even when empty), except for hosts listed in `no_proxy`/`NO_PROXY`. Turns stream as server-sent events, which proxies pass on as they arrive.
+- The client reaches the gateway through `http_proxy`/`HTTP_PROXY` when set (the lower-case one wins, even when empty), except for hosts listed in `no_proxy`/`NO_PROXY`. Scan turns stream as server-sent events, which proxies pass on as they arrive. A pentest request is answered only when its turn ends, so a proxy must keep a silent connection open for as long as a turn may run. The pentest engine's container connects to the gateway directly, not through these proxy variables.
 - `openhack dashboard start` refuses to reuse a running dashboard that was started with a different gateway setting; stop it first.
 
 Limits, set with options to `bun run claude-gateway` (see `--help`):
 
-- `--max-requests` (default 100): turns allowed for one run of the gateway. Only turns whose `claude` process started count. When none are left, a scan stops as partial with a message that says so, and continues on resume once the gateway has been restarted.
+- `--max-requests` (default 100): turns allowed for one run of the gateway. Only turns whose `claude` process started count. When none are left, a scan stops as partial with a message that says so, and continues on resume once the gateway has been restarted. A pentest shares this cap and makes many requests, so raise it before starting one.
 - `--concurrency` (default 4): turns run at once; the rest wait their turn.
 - `--timeout` (default 300 seconds): the longest one turn may run, not counting the time it waits for a free slot.
 - `--models` (default `sonnet,opus,haiku`): allowed model names. Each also allows its `claude-<name>-<version>` IDs.
@@ -163,9 +163,10 @@ Limits, set with options to `bun run claude-gateway` (see `--help`):
 Security:
 
 - The gateway listens on the loopback address only, needs the bearer token on every request (compared in constant time), and refuses requests from web pages. It reads at most two request bodies at once, and refuses a turn before reading its body when none are left.
-- A client sends typed fields only: system prompt, JSON schema, model, effort and prompt. The gateway refuses unknown fields, models outside the allowed list, oversized fields and system prompts that start with a dash, and builds the `claude` command itself with the same isolation as a local Claude Code scan, with native tools and MCP servers turned off. A client cannot choose flags, paths or environment variables.
+- A scan turn (`/v1/turn`) sends typed fields only: system prompt, JSON schema, model, effort and prompt. The gateway refuses unknown fields, models outside the allowed list, oversized fields and system prompts that start with a dash, and builds the `claude` command itself with the same isolation as a local Claude Code scan, with native tools and MCP servers turned off. A client cannot choose flags, paths or environment variables.
+- A pentest uses a second endpoint, `/v1/chat/completions`, an OpenAI-compatible subset that accepts `model`, `messages`, `tools`, `tool_choice`, `response_format`, `stream` set to false and `n` set to 1, and refuses anything else. The gateway turns each request into one `claude` turn with the same isolation, whose only tool is `StructuredOutput`. The tools a request names are never run on the host: the answer says which to call, and the pentest engine runs them in its sandbox. Each request counts as one turn.
 - The gateway checks the login with `claude auth status` and accepts a Claude account login; it never reads credential files.
-- Only the event fields OpenHack's checks need are sent back, so host paths, session IDs and account details stay on the host; the text of a failed result is replaced with a fixed message. The gateway stops the `claude` process on every event a local scan stops on, and if Claude Code reports or uses any tool other than `StructuredOutput` and the scanner's source operations, any server or MCP tool, or any MCP server. When the client disconnects or cancels, the host process is terminated.
+- On `/v1/turn`, only the event fields OpenHack's checks need are sent back, so host paths, session IDs and account details stay on the host; the text of a failed result is replaced with a fixed message. The gateway stops the `claude` process on every event a local scan stops on, and if Claude Code reports or uses any tool other than `StructuredOutput` and the scanner's source operations, any server or MCP tool, or any MCP server. When the client disconnects or cancels, the host process is terminated.
 - On `SIGINT`, `SIGTERM` or `SIGHUP` the gateway stops every running turn and login check, including processes that ignore `SIGTERM`, and exits once they are gone and their temporary folders are removed (at most 20 seconds). A process that moves into its own session cannot hold a turn or its slot past the time limit, but it is not part of the process group the gateway stops.
 - Every turn counts against your Claude plan's usage limits.
 
@@ -195,9 +196,18 @@ Only test systems you are authorized to test. Each engagement records who author
 What a pentest needs:
 
 - **Docker**, running (Docker Desktop, OrbStack or Colima). When one is installed but stopped, the Pentests page starts it. When none is installed, the page links to [Docker's install page](https://docs.docker.com/get-started/get-docker/); OpenHack does not download or install Docker for you.
-- **A model** from OpenAI, Morph or a custom OpenAI-compatible endpoint. Pentests use the default provider when it can run them, otherwise the first of those that is connected.
+- **A model** from OpenAI, Morph or a custom OpenAI-compatible endpoint. Pentests use the default provider when it can run them, otherwise the first of those that is connected. With the [host gateway](#claude-code-from-a-sandbox-host-gateway) configured, pentests run on Claude Code and nothing else.
 
 Nothing else is installed by hand. The pentest engine runs in its own container, so no Python is needed. Its three images (the engine, the agent's sandbox with a browser and testing tools, and the egress proxy) are downloaded before the first pentest and reused after that; a build that has not been published builds them locally instead.
+
+### Pentests on Claude Code
+
+A pentest runs on a Claude subscription only through the [host gateway](#claude-code-from-a-sandbox-host-gateway).
+
+- **Network.** Docker is needed as usual, and the engine's container must be able to reach the gateway. The gateway listens on the host's loopback address only, and the container reaches it as `host.docker.internal`, which has to lead to the machine the gateway runs on. A plain Docker Engine on Linux does not reach a loopback service this way.
+- **Limits.** A subscription has no dollar price, so the spend limit does not apply. The run is bounded by its time limit and by the gateway's request cap, 100 turns unless you raise it: `bun run claude-gateway --max-requests 2000`, for example. A pentest makes many model requests, a retried request uses another turn, and every turn counts against your Claude plan's usage limits.
+- **Running out.** When the cap is spent the run stops asking. Findings already reported are kept, those not yet checked are marked as not validated, and the report says it is incomplete. A tester that had not reported yet loses what it found, and a run with nothing reported fails.
+- **Coverage.** Claude may decline some security testing steps, which can leave gaps. There is no context compaction, so a very long testing conversation can outgrow the model's context window and end that part of the testing early. A run that reports nothing does not show the target is secure.
 
 ### Email verification (optional OpenHack sign-in)
 
@@ -207,7 +217,7 @@ Many apps send a code or a link by email before a new account can sign in. To te
 
 Signing in is optional, and nothing else in OpenHack needs it. Without it, pentests run as before and skip flows that need email. When signed in, the only things sent to OpenHack are the request for addresses (how many, and a label made from the target's host name) and the checks for new mail. Mail sent to those addresses is received by OpenHack and deleted after seven days. Your source code, findings, reports and model keys stay on your machine. Sign out in the same place; the sign-in is stored in `account.json` in the workspace, readable only by you.
 
-Each engagement sets a time limit and a spend limit; a run stops at whichever comes first. The spend limit needs the model's price: Morph publishes its prices, and OpenAI prices are in `src/harnesses/pentest/engine/prices.json`. For other models only the time limit applies, and the Pentests page says so. Test-account passwords stay in the engagement file, are never returned by the dashboard API, and leave the host's disk as soon as they are handed to the engine's container.
+Each engagement sets a time limit and a spend limit; a run stops at whichever comes first. The spend limit needs the model's price: Morph publishes its prices, and OpenAI prices are in `src/harnesses/pentest/engine/prices.json`. For other models only the time limit applies, and the Pentests page says so. On Claude Code through the host gateway, the time limit and the gateway's request cap apply. Test-account passwords stay in the engagement file, are never returned by the dashboard API, and leave the host's disk as soon as they are handed to the engine's container.
 
 ## Terminal commands
 
