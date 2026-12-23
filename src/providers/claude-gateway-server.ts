@@ -5,7 +5,8 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { scanToolSet } from "../harnesses/code-scanning/tools";
 import { runCli, subscriptionEnvironment, type CliRunner } from "./cli-process";
-import { GATEWAY_BODY_LIMIT, GATEWAY_DEFAULT_MODELS, GATEWAY_STATUS_PATH, GATEWAY_TURN_PATH, TURNS_EXHAUSTED, gatewayModelAllowed, gatewayTurnProblem, gatewayTurnSchema, type GatewayFrame, type GatewayStatus, type GatewayTurn } from "./claude-gateway";
+import { GATEWAY_BODY_LIMIT, GATEWAY_CHAT_PATH, GATEWAY_DEFAULT_MODELS, GATEWAY_STATUS_PATH, GATEWAY_TURN_PATH, TURNS_EXHAUSTED, gatewayModelAllowed, gatewayTurnProblem, gatewayTurnSchema, type GatewayFrame, type GatewayStatus, type GatewayTurn } from "./claude-gateway";
+import { buildChatTurn, chatCompletion, chatError, parseChatRequest, readChatReply, type ChatPlan } from "./claude-gateway-chat";
 import { claudeAuthStatusArgs, claudeTurnArgs } from "./subscription";
 
 /**
@@ -13,6 +14,9 @@ import { claudeAuthStatusArgs, claudeTurnArgs } from "./subscription";
  * token, takes typed turn fields, and runs the host's Claude Code with the same
  * isolation flags as a local turn. Clients never choose flags, paths or environment.
  * It is meant for one person using their own Claude login from their own sandbox.
+ * Two routes run turns: /v1/turn streams a scanner turn's events, and /v1/chat/completions
+ * answers an OpenAI-compatible chat request (for the pentest engine) once its turn ends.
+ * Both share the token, the checks before a turn, the cap, the queue and shutdown.
  */
 export interface GatewayOptions {
   token: string;
@@ -25,6 +29,8 @@ export interface GatewayOptions {
   /** Longest a single Claude Code turn may run. */
   timeoutMs?: number;
   heartbeatMs?: number;
+  /** Seconds a connection may stay silent; Bun's idleTimeout. A chat completion lifts it while its turn runs. */
+  idleTimeout?: number;
   runner?: CliRunner;
   log?: (line: string) => void;
 }
@@ -37,11 +43,13 @@ export interface GatewayServer {
   readingBodies(): number;
 }
 
-export const GATEWAY_DEFAULTS = {port: 7869, maxRequests: 100, concurrency: 4, timeoutMs: 300_000, heartbeatMs: 5_000} as const;
+export const GATEWAY_DEFAULTS = {port: 7869, maxRequests: 100, concurrency: 4, timeoutMs: 300_000, heartbeatMs: 5_000, idleTimeout: 120} as const;
 /** Bodies read at once, so unfinished uploads cannot hold memory for many turns. */
 const MAX_BODIES = 2;
 /** StructuredOutput, and the scanner's source operations, which the client may replay through its own snapshot. */
 const ALLOWED_TOOLS: ReadonlySet<string> = new Set<string>(["StructuredOutput", ...scanToolSet.definitions.map(tool => tool.name)]);
+/** A chat completion has no source operations: StructuredOutput is its only legitimate tool. */
+const CHAT_TOOLS: ReadonlySet<string> = new Set<string>(["StructuredOutput"]);
 
 /** The gateway refused what Claude Code did: the reason has already been sent, and nothing more is. */
 class GatewayRefusal extends Error {}
@@ -207,6 +215,8 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
   const maxRequests = options.maxRequests ?? GATEWAY_DEFAULTS.maxRequests, concurrency = options.concurrency ?? GATEWAY_DEFAULTS.concurrency;
   const timeoutMs = options.timeoutMs ?? GATEWAY_DEFAULTS.timeoutMs, heartbeatMs = options.heartbeatMs ?? GATEWAY_DEFAULTS.heartbeatMs;
   for (const [name, value] of [["maxRequests", maxRequests], ["concurrency", concurrency], ["timeoutMs", timeoutMs], ["heartbeatMs", heartbeatMs]] as const) if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive whole number.`);
+  const idleTimeout = options.idleTimeout ?? GATEWAY_DEFAULTS.idleTimeout;
+  if (!Number.isInteger(idleTimeout) || idleTimeout < 1 || idleTimeout > 255) throw new Error("idleTimeout must be a whole number of seconds from 1 to 255.");
   if (!/^[A-Za-z0-9_-]{32,256}$/.test(options.token)) throw new Error("The gateway token is not valid.");
   const runner = options.runner ?? runCli, log = options.log ?? (() => {});
   const expected = digest(options.token);
@@ -387,22 +397,93 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
     } catch (error) { admitted.forget(); throw error; }
   };
 
+  /*
+   * Chat statuses, chosen for the engine, which retries 408, 424, 429 and every 5xx, and whose
+   * adapter resends once without response_format after a 400 or 422 to a request that had one.
+   * Refusals before the claude process starts are never charged; the rest are.
+   *   400 bad JSON, fields, references, model, schema   413 too large   415 content type
+   *   401 token   403 browser, turns_exhausted, forbidden_tool, isolation_failed, claude_unsupported:
+   *       final, because a retry cannot succeed and would spend another turn
+   *   502 claude_error, invalid_model_output, output_too_large: retried, as a new answer may differ
+   *   503 not_ready, claude_unavailable, gateway_unavailable, shutting_down: retried, uncharged
+   *   504 turn_timeout: retried, charged
+   */
+  const chatRefuse = (refusal: Refusal) => json(refusal.status, chatError(refusal.status, refusal.message, refusal.code));
+  const chatRoute: Route<ChatPlan> = {
+    words: {media: "Send the request as application/json.", tooLarge: "The request is larger than the gateway accepts.", json: "The request is not valid JSON."},
+    refuse: chatRefuse,
+    validate(body) {
+      const parsed = parseChatRequest(body);
+      if (!parsed.ok) return {ok: false, refusal: parsed.problem};
+      if (!gatewayModelAllowed(parsed.request.model, models)) return {ok: false, refusal: {status: 400, message: `This gateway does not allow that model. Allowed: ${models.join(", ")}, or their claude-<name>-<version> IDs.`, code: "model_not_allowed"}};
+      const built = buildChatTurn(parsed.request);
+      if ("problem" in built) return {ok: false, refusal: built.problem};
+      // The same final checks as a scanner turn; the mapping already keeps within them.
+      const problem = gatewayTurnProblem(built.turn);
+      if (problem) return {ok: false, refusal: {status: problem.status, message: problem.message, code: problem.status === 413 ? "too_large" : "invalid_request"}};
+      if (built.turn.system.startsWith("-")) return {ok: false, refusal: {status: 400, message: "The system prompt may not start with a dash.", code: "invalid_request"}};
+      return {ok: true, turn: built.turn, extra: built.plan};
+    },
+  };
+
+  /**
+   * OpenAI-compatible Chat Completions, not streamed: one isolated turn whose only tool is
+   * StructuredOutput, answered once it ends. The connection may stay silent for the whole
+   * turn, so its idle timeout is lifted once the request is reserved; a disconnect still
+   * aborts the run through request.signal.
+   */
+  const chatCompletions = async (request: Request, server: Bun.Server<undefined>): Promise<Response> => {
+    const admitted = await admit(request, chatRoute, () => server.timeout(request, 0));
+    if (admitted instanceof Response) return admitted;
+    try {
+      const events: Json[] = [];
+      const outcome = await track(execute(admitted, frame => { if (frame.t === "event") events.push(frame.event); }, {heartbeat: false, tools: CHAT_TOOLS, label: ", chat completion"}));
+      return chatAnswer(admitted, outcome, events);
+    } catch (error) { admitted.forget(); throw error; }
+  };
+
+  /** The completion, or the refusal that fits how the turn ended (see the statuses above chatRefuse). */
+  const chatAnswer = (job: Admitted<ChatPlan>, outcome: Outcome, events: Json[]): Response => {
+    const fail = (status: number, code: string, message: string) => chatRefuse({status, code, message});
+    if (outcome.kind === "refused") return fail(403, "forbidden_tool", "Claude Code tried to use a tool other than StructuredOutput; the turn was stopped.");
+    if (outcome.kind === "halt") return fail(403, "isolation_failed", "Claude Code on the host did not run with the isolation the gateway requires; the turn was stopped.");
+    if (outcome.kind === "failed") {
+      if (outcome.reason === "tempdir") return fail(503, "gateway_unavailable", "The gateway could not create a temporary folder on the host.");
+      if (outcome.reason === "missing") return fail(503, "claude_unavailable", "Claude Code could not start on the host. Install it and make it available on PATH.");
+      if (outcome.reason === "timeout") return fail(504, "turn_timeout", `The Claude Code turn timed out; the gateway allows ${Math.round(timeoutMs / 1000)} s per turn.`);
+      if (outcome.reason === "output") return fail(502, "output_too_large", "Claude Code output exceeded its limit.");
+      if (outcome.reason === "cancelled") return closing ? chatRefuse(SHUTTING_DOWN) : fail(503, "cancelled", "The turn was cancelled.");
+      return fail(502, "claude_error", "Claude Code stopped unexpectedly.");
+    }
+    if (outcome.unsupportedFlags) return fail(403, "claude_unsupported", "Claude Code on the host does not support an option the gateway requires. Update Claude Code on the host.");
+    const result = events.findLast(event => event.type === "result");
+    if (!result) return fail(502, "claude_error", "Claude Code ended without a result.");
+    if (result.is_error === true || result.subtype !== "success" || result.result === FAILED_RESULT) return fail(502, "claude_error", FAILED_RESULT);
+    if (outcome.code !== 0) return fail(502, "claude_error", "Claude Code exited with an error.");
+    if (Array.isArray(result.permission_denials) && result.permission_denials.length) return fail(502, "claude_error", "Claude Code asked for tools that are not available.");
+    if (result.structured_output === undefined) return fail(502, "invalid_model_output", "Claude Code did not return a structured answer.");
+    const reply = readChatReply(job.extra, result.structured_output);
+    if (!reply.ok) return fail(502, "invalid_model_output", reply.message);
+    return json(200, chatCompletion(job.turn.model, reply, result.usage));
+  };
+
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: options.port ?? GATEWAY_DEFAULTS.port,
     maxRequestBodySize: GATEWAY_BODY_LIMIT,
-    idleTimeout: 120,
-    async fetch(request) {
+    idleTimeout,
+    async fetch(request, server) {
+      const path = new URL(request.url).pathname, chat = path === GATEWAY_CHAT_PATH;
       // Browsers send Origin; this gateway serves only OpenHack clients, never web pages.
-      if (request.headers.has("origin")) return refuse(403, "Browser requests are not accepted.");
-      if (!authorized(request)) return refuse(401, "Unauthorized.");
-      const path = new URL(request.url).pathname;
+      if (request.headers.has("origin")) return chat ? chatRefuse({status: 403, message: "Browser requests are not accepted.", code: "browser_request"}) : refuse(403, "Browser requests are not accepted.");
+      if (!authorized(request)) return chat ? chatRefuse({status: 401, message: "Unauthorized.", code: "invalid_api_key"}) : refuse(401, "Unauthorized.");
       if (path === GATEWAY_STATUS_PATH && request.method === "GET") {
         const state = await readiness();
         const status: GatewayStatus = {ready: state.ready, message: state.message, models, remaining: Math.max(0, maxRequests - used - reserved)};
         return json(200, status);
       }
       if (path === GATEWAY_TURN_PATH && request.method === "POST") return turn(request);
+      if (chat && request.method === "POST") return chatCompletions(request, server);
       return refuse(404, "Not found.");
     },
     error() { return refuse(500, "The gateway could not handle the request."); },

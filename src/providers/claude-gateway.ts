@@ -19,6 +19,8 @@ export const GATEWAY_TOKEN_VARIABLE = "OPENHACK_CLAUDE_GATEWAY_TOKEN";
 export const GATEWAY_PROXY_VARIABLES = ["http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY"] as const;
 export const GATEWAY_TURN_PATH = "/v1/turn";
 export const GATEWAY_STATUS_PATH = "/v1/status";
+/** OpenAI-compatible Chat Completions on the same process, port and token, for the pentest engine. */
+export const GATEWAY_CHAT_PATH = "/v1/chat/completions";
 export const GATEWAY_EFFORTS = ["low", "medium", "high", "xhigh"] as const satisfies readonly ReasoningEffort[];
 export const GATEWAY_DEFAULT_MODELS = ["sonnet", "opus", "haiku"] as const;
 /**
