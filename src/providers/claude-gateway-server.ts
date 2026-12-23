@@ -52,7 +52,10 @@ const ALLOWED_TOOLS: ReadonlySet<string> = new Set<string>(["StructuredOutput", 
 const CHAT_TOOLS: ReadonlySet<string> = new Set<string>(["StructuredOutput"]);
 
 /** The gateway refused what Claude Code did: the reason has already been sent, and nothing more is. */
-class GatewayRefusal extends Error {}
+class GatewayRefusal extends Error {
+  /** tool: the name Claude Code called, when it was a plain tool use. */
+  constructor(readonly tool?: string) { super(); }
+}
 /** The gateway stopped the process after sending on the event that requires it, as the local check would. */
 class GatewayHalt extends Error {}
 class Cancelled extends Error {}
@@ -127,7 +130,7 @@ export function createGatewayMonitor(send: (frame: GatewayFrame) => void, tools:
     if (forbiddenTool(event, tools)) {
       refused = true;
       send({t: "error", message: "Claude Code tried to use a tool other than StructuredOutput or a scanner source operation; the turn was stopped."});
-      halt(new GatewayRefusal());
+      halt(new GatewayRefusal(contentOf(event).map(item => item.name).find((name): name is string => typeof name === "string" && !tools.has(name))));
       return;
     }
     send({t: "event", event: sanitizeClaudeEvent(event)});
@@ -312,7 +315,7 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
    * isolated claude process under the monitor. Every frame goes to `send`. Never rejects;
    * gives the reservation, the run and the queue place back, and removes the folder.
    */
-  const execute = async (job: Admitted<unknown>, send: (frame: GatewayFrame) => void, how: {heartbeat: boolean; tools: ReadonlySet<string>; label: string}): Promise<Outcome> => {
+  const execute = async (job: Admitted<unknown>, send: (frame: GatewayFrame) => void, how: {heartbeat: boolean; tools: ReadonlySet<string>; label: string; offered?: readonly string[]}): Promise<Outcome> => {
     const {turn: value, run, release, forget} = job;
     const heartbeat = how.heartbeat ? setInterval(() => send({t: "heartbeat"}), heartbeatMs) : undefined;
     if (how.heartbeat) send({t: "heartbeat"});
@@ -339,7 +342,12 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
       return {kind: "exit", code: result.exitCode, unsupportedFlags: unsupported};
     } catch (error) {
       if (error instanceof GatewayHalt) { send({t: "stopped"}); log("A turn was stopped on an event the client checks."); return {kind: "halt"}; }
-      if (error instanceof GatewayRefusal) { log("A turn was stopped: Claude Code used a tool that is not allowed."); return {kind: "refused"}; }
+      if (error instanceof GatewayRefusal) {
+        // The name itself comes from the model and stays out of the log; whether the request offered it tells the two causes apart.
+        const offered = how.offered?.some(name => name.toLowerCase() === error.tool?.toLowerCase());
+        log(`A turn was stopped: Claude Code used a tool that is not allowed${how.offered ? `, by the name of a tool the request ${offered ? "offers" : "does not offer"}` : ""}.`);
+        return {kind: "refused"};
+      }
       // A claude that could not start never ran, so the turn is not charged.
       if (charged && error instanceof Error && error.message === CLAUDE_MISSING) { used--; charged = false; }
       const known = error instanceof Error ? forwardable.get(error.message) : undefined;
@@ -402,8 +410,9 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
    * adapter resends once without response_format after a 400 or 422 to a request that had one.
    * Refusals before the claude process starts are never charged; the rest are.
    *   400 bad JSON, fields, references, model, schema   413 too large   415 content type
-   *   401 token   403 browser, turns_exhausted, forbidden_tool, isolation_failed, claude_unsupported:
+   *   401 token   403 browser, turns_exhausted, isolation_failed, claude_unsupported:
    *       final, because a retry cannot succeed and would spend another turn
+   *   403 forbidden_tool: the engine asks again twice at most, as a new answer usually obeys
    *   502 claude_error, invalid_model_output, output_too_large: retried, as a new answer may differ
    *   503 not_ready, claude_unavailable, gateway_unavailable, shutting_down: retried, uncharged
    *   504 turn_timeout: retried, charged
@@ -437,7 +446,7 @@ export function startClaudeGateway(options: GatewayOptions): GatewayServer {
     if (admitted instanceof Response) return admitted;
     try {
       const events: Json[] = [];
-      const outcome = await track(execute(admitted, frame => { if (frame.t === "event") events.push(frame.event); }, {heartbeat: false, tools: CHAT_TOOLS, label: ", chat completion"}));
+      const outcome = await track(execute(admitted, frame => { if (frame.t === "event") events.push(frame.event); }, {heartbeat: false, tools: CHAT_TOOLS, label: ", chat completion", offered: admitted.extra.tools}));
       return chatAnswer(admitted, outcome, events);
     } catch (error) { admitted.forget(); throw error; }
   };

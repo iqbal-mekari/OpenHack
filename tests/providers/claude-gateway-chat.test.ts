@@ -696,3 +696,40 @@ describe("chat completions: schema copying", () => {
     expect(Object.values(schema.$defs as Record<string, Record<string, unknown>>).some(def => Object.keys(def).includes("__proto__"))).toBe(true);
   });
 });
+
+describe("chat completions: calling the request's tools directly", () => {
+  const tools = [{type: "function", function: {name: "bash", parameters: {type: "object", properties: {command: {type: "string"}}, required: ["command"]}}}];
+  const built = (request: Record<string, unknown>) => {
+    const parsed = parseChatRequest({model: "sonnet", messages: [{role: "system", content: "Use the bash tool."}, {role: "user", content: "go"}], ...request});
+    if (!parsed.ok) throw new Error(parsed.problem.message);
+    const result = buildChatTurn(parsed.request);
+    if ("problem" in result) throw new Error(result.problem.message);
+    return result.turn;
+  };
+
+  test("a turn that offers tools says they are requested through StructuredOutput, never called directly", () => {
+    for (const request of [{tools}, {tools, tool_choice: "required"}, {tools, tool_choice: {type: "function", function: {name: "bash"}}}]) {
+      const turn = built(request);
+      // After the client's own instructions, which tell Claude to use the tool.
+      const last = turn.prompt.slice(turn.prompt.lastIndexOf(">>>"));
+      expect(last).toContain("StructuredOutput is the only tool you can call");
+      expect(last).toContain("bash");
+      expect(turn.system).toContain("StructuredOutput is the only tool you can call");
+    }
+    expect(built({}).prompt).not.toContain("bash");
+  });
+
+  test("the log says whether a forbidden tool carried a name the request offered, and never the name itself", async () => {
+    for (const [called, expected] of [["bash", "a tool the request offers"], ["Bash", "a tool the request offers"], ["WebFetch", "a tool the request does not offer"]] as const) {
+      const lines: string[] = [];
+      const state = fake([request => hang([INIT, {type: "assistant", message: {content: [{type: "tool_use", id: "t1", name: called, input: {command: "id"}}]}}])(request)]);
+      const {server} = gateway(state, {log: line => lines.push(line)});
+      await refusal(await chat(server, body({tools})), 403, "forbidden_tool");
+      expect(server.remaining()).toBe(99);
+      const stopped = lines.filter(line => line.includes("not allowed"));
+      expect(stopped).toHaveLength(1);
+      expect(stopped[0]).toContain(expected);
+      expect(stopped[0]).not.toMatch(/bash|webfetch/i);
+    }
+  });
+});
