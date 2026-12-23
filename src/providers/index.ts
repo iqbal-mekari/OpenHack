@@ -5,8 +5,11 @@ import { MORPH_BASE_URL, customKeyName, customRef, isCustomRef, customRefId, pro
 import { AnthropicClient } from "./anthropic";
 import { ChatCompletionsClient, endpointRequest } from "./chat-completions";
 import { ClaudeCodeClient, CodexClient, probeSubscriptionLogin } from "./subscription";
+import { ClaudeGatewayClient, gatewayConfig, gatewayMode, gatewayOnlyMessage, gatewayStatus } from "./claude-gateway";
 
 export function defaultModel(provider: ProviderId): string {
+  // The gateway allows model families; its first default is the one it is sure to accept.
+  if (provider === "claude-code" && gatewayMode()) return "sonnet";
   if (provider === "openai") return process.env.OPENAI_MODEL || providerDefinitions.openai.defaultModel;
   if (provider === "anthropic") return process.env.ANTHROPIC_MODEL || providerDefinitions.anthropic.defaultModel;
   if (provider === "morph") return process.env.MORPH_MODEL || providerDefinitions.morph.defaultModel;
@@ -14,6 +17,12 @@ export function defaultModel(provider: ProviderId): string {
 }
 
 export function createClient(settings: Settings, saved: ApiCredentials = {}): AgentClient {
+  if (gatewayMode()) {
+    // Fails closed: an invalid gateway setup throws here and never falls back to a local CLI or API.
+    const gateway = gatewayConfig();
+    if (settings.provider !== "claude-code") throw new Error(gatewayOnlyMessage());
+    return new ClaudeGatewayClient(gateway, settings.model, settings.reasoning);
+  }
   const credentials = effectiveCredentials(saved);
   switch (settings.provider) {
     case "openai": return new OpenAIClient(credentials.openai ?? "", settings.model, undefined, undefined, settings.reasoning);
@@ -63,7 +72,31 @@ async function subscriptionStatuses(refresh: boolean): Promise<ProviderStatus[]>
   return loginCache.pending;
 }
 
+let gatewayCache: {expires: number; pending: Promise<ProviderStatus>} | undefined;
+/** Claude Code's row in gateway mode: what the gateway reports, or why the setup is invalid. */
+async function gatewayRow(refresh: boolean): Promise<ProviderStatus> {
+  if (refresh || !gatewayCache || gatewayCache.expires < Date.now()) {
+    const pending = (async (): Promise<ProviderStatus> => {
+      try {
+        const status = await gatewayStatus(gatewayConfig());
+        return {id: "claude-code", ready: status.ready, detail: status.ready ? `Through the host Claude gateway. ${status.message} ${status.remaining} turns remain in this gateway run.` : status.message};
+      } catch (error) {
+        return {id: "claude-code", ready: false, detail: error instanceof Error ? error.message : "The host Claude gateway could not be reached."};
+      }
+    })();
+    gatewayCache = {expires: Date.now() + 15_000, pending};
+  }
+  return gatewayCache.pending;
+}
+
+/** In gateway mode every provider but Claude Code is shown as turned off. */
+async function gatewayStatuses(refresh: boolean, customEndpoints: CustomEndpoint[]): Promise<ProviderStatus[]> {
+  const off = (id: ProviderRef): ProviderStatus => ({id, ready: false, detail: gatewayOnlyMessage()});
+  return [off("openai"), off("anthropic"), off("morph"), ...customEndpoints.map(endpoint => off(customRef(endpoint.id))), off("codex"), await gatewayRow(refresh)];
+}
+
 export async function providerStatuses(refresh = false, saved: ApiCredentials = {}, customEndpoints: CustomEndpoint[] = []): Promise<ProviderStatus[]> {
+  if (gatewayMode()) return gatewayStatuses(refresh, customEndpoints);
   const credentials = effectiveCredentials(saved);
   const apiStatus = (id: "openai" | "anthropic" | "morph"): ProviderStatus => {
     const variable = credentialVariables[id]!;
@@ -84,6 +117,13 @@ export async function providerStatuses(refresh = false, saved: ApiCredentials = 
 const API_NAMES: Record<"openai" | "anthropic" | "morph", string> = { openai: "an OpenAI", anthropic: "an Anthropic", morph: "a Morph" };
 
 export async function requireProvider(provider: ProviderRef, saved: ApiCredentials = {}, customEndpoints: CustomEndpoint[] = []): Promise<void> {
+  if (gatewayMode()) {
+    const gateway = gatewayConfig();
+    if (provider !== "claude-code") throw new Error(gatewayOnlyMessage());
+    const status = await gatewayStatus(gateway);
+    if (!status.ready) throw new Error(status.message);
+    return;
+  }
   if (provider === "openai" || provider === "anthropic" || provider === "morph") {
     if (!effectiveCredentials(saved)[provider]) throw new Error(`Connect ${API_NAMES[provider]} API key in OpenHack setup or set ${credentialVariables[provider]}.`);
     return;

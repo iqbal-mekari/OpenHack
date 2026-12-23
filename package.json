@@ -23,6 +23,7 @@
     "dev": "bun scripts/dev.ts",
     "start": "bun src/cli/index.ts",
     "dashboard": "bun src/cli/index.ts dashboard",
+    "claude-gateway": "bun scripts/claude-gateway.ts",
     "build": "bun scripts/build.ts",
     "build:standalone": "bun scripts/build.ts --standalone",
     "build:all": "bun scripts/build.ts --all-targets",

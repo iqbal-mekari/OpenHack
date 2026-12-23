@@ -6,6 +6,7 @@ import { MORPH_BASE_URL, isCustomRef, type CustomEndpoint, type ProviderId, type
 import { endpointRequest } from "./chat-completions";
 import { runCli, subscriptionEnvironment, type CliRunner } from "./cli-process";
 import { MAX_LIST_BYTES, readJsonLimited } from "./bounded-json";
+import { gatewayConfig, gatewayMode, gatewayOnlyMessage, gatewayStatus } from "./claude-gateway";
 
 /** The provider refused the API key (HTTP 401). The message never echoes the response. */
 export class KeyRejectedError extends Error {}
@@ -26,6 +27,12 @@ export interface ModelListOptions {
 export async function listProviderModels(provider: ProviderRef, options: ModelListOptions = {}): Promise<ProviderModel[]> {
   const signal = AbortSignal.any([options.signal ?? new AbortController().signal, AbortSignal.timeout(20_000)]);
   const request = options.request ?? fetch;
+  if (gatewayMode()) {
+    const gateway = gatewayConfig();
+    if (provider !== "claude-code") throw new Error(gatewayOnlyMessage());
+    const status = await gatewayStatus(gateway, {signal});
+    return status.models.map(model => ({ id: model, label: `${model.charAt(0).toUpperCase()}${model.slice(1)} (latest)` }));
+  }
   if (isCustomRef(provider)) return customModels(options.endpoint, options.key, request, signal);
   switch (provider) {
     case "openai": return openAIModels(options.key, request, signal);

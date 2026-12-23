@@ -126,6 +126,41 @@ openhack config set reasoning high
 
 Switching the saved provider chooses its default model. A model supplied for an individual scan applies only to that scan. Resumed scans retain their original provider, model, and configuration.
 
+### Claude Code from a sandbox (host gateway)
+
+When OpenHack runs inside a sandbox or virtual machine that has no Claude login and no network, it can use the Claude Code installed on the host through a small gateway that runs on the host. The gateway is for your own use with your own Claude login, from your own sandbox. Do not use it to serve other people or share access to your account.
+
+On the host, from a source checkout, with Claude Code signed in:
+
+```sh
+bun run claude-gateway
+```
+
+It listens on `127.0.0.1:7869` and keeps a random token in an owner-only file, by default `~/.openhack/claude-gateway/token`; the token is never printed. In the sandbox, point OpenHack at the gateway and give it the token:
+
+```sh
+export OPENHACK_CLAUDE_GATEWAY_URL='http://host.docker.internal:7869'
+export OPENHACK_CLAUDE_GATEWAY_TOKEN='<contents of the token file>'
+openhack scan /path/to/project --claude-code
+```
+
+While these variables are set, Claude Code through the gateway is the only provider: every other provider, the Codex and local Claude Code CLIs, and pentests are refused with a message that says so. If either variable is set and the configuration is invalid or incomplete, OpenHack stops with an error instead of using another provider. The client honours `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`.
+
+Limits, set with options to `bun run claude-gateway` (see `--help`):
+
+- `--max-requests` (default 100): turns allowed for one run of the gateway. After that it refuses turns until it is restarted.
+- `--concurrency` (default 4): turns run at once; the rest wait their turn.
+- `--timeout` (default 300 seconds): the longest one turn may run.
+- `--models` (default `sonnet,opus,haiku`): allowed model names. Each also allows its `claude-<name>-<version>` IDs.
+
+Security:
+
+- The gateway listens on the loopback address only, needs the bearer token on every request (compared in constant time), and refuses requests from web pages.
+- A client sends typed fields only: system prompt, JSON schema, model, effort and prompt. The gateway refuses unknown fields, models outside the allowed list, oversized bodies and system prompts that start with a dash, and builds the `claude` command itself with the same isolation as a local Claude Code scan, with native tools and MCP servers turned off. A client cannot choose flags, paths or environment variables.
+- The gateway checks the login with `claude auth status` and accepts a Claude account login; it never reads credential files.
+- Only the event fields OpenHack's checks need are sent back, so host paths, session IDs and account details stay on the host. If Claude Code reports any tool other than `StructuredOutput` or any MCP server, the gateway stops the turn. When the client disconnects or cancels, the host process is terminated.
+- Every turn counts against your Claude plan's usage limits.
+
 ## Dashboard
 
 - **OpenHack Assistant:** the home page. Ask about your projects and findings in plain language, or tell it to start a scan, resume one, triage a finding, or set up a pentest. Creating, editing, deleting or starting a pentest is shown as a Run / Cancel card you approve first; API keys never pass through the chat.

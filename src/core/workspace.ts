@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import { reasoningEfforts, type AgentClient } from "../harnesses/code-scanning/openai";
 import { createClient, defaultModel, providerStatuses, requireProvider } from "../providers";
+import { GATEWAY_URL_VARIABLE, gatewayMode } from "../providers/claude-gateway";
 import { KeyRejectedError, checkEndpointKey, listProviderModels, morphCatalog, morphPrices } from "../providers/models";
 import { LEGACY_CUSTOM_ID, MORPH_BASE_URL, customEndpointSchema, customKeyName, providerLabel, customRef, customRefId, isCustomRef } from "../shared/providers";
 import type { CustomEndpoint, ProviderModel, ProviderRef } from "../shared/providers";
@@ -156,6 +157,8 @@ export class LocalWorkspace {
    * Morph or a custom endpoint), else the first of those that is connected.
    */
   private async pentestModel(choice?: {provider: string; name: string}): Promise<PentestModel> {
+    // The host Claude gateway is then the only provider, and pentests cannot run on Claude Code.
+    if (gatewayMode()) return {ok: false, detail: `Pentests are turned off: OpenHack is set to use only Claude Code through the host Claude gateway (${GATEWAY_URL_VARIABLE}), and pentests run on OpenAI, Morph or an OpenAI-compatible endpoint.`};
     const settings = await this.getConfiguration();
     const saved = await readCredentials(this.home);
     const credentials = effectiveCredentials(saved);
@@ -254,7 +257,7 @@ export class LocalWorkspace {
     // OpenHack rather than chosen: they move to the new ceiling.
     if (saved.maxScanUsd === undefined && saved.workers === 4) saved.workers = 32;
     const build = (from: z.infer<typeof settingsPatchSchema>) => {
-      const provider: ProviderRef = from.provider ?? "openai";
+      const provider: ProviderRef = from.provider ?? (gatewayMode() ? "claude-code" : "openai");
       const defaults: Settings = {provider, model: isCustomRef(provider) ? "" : defaultModel(provider), workers: 32, maxScanUsd: DEFAULT_SCAN_USD, steps: 20, context: "", port: 6969, reasoning: provider === "openai" ? reasoning : undefined};
       const merged = {...defaults, ...from};
       // Older settings had one model; it belongs to the saved provider.

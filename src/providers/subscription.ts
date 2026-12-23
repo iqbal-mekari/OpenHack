@@ -7,19 +7,29 @@ import { systemPrompt } from "../harnesses/code-scanning/prompts";
 import { scanTools, scanToolSet } from "../harnesses/code-scanning/tools";
 import { createEnvelopeSchema, inspectEvent, parseAnswer, parseToolArguments, createClaudeProtocolMonitor, ClaudeSourceRequest, ClaudeSourceCorrection, type Envelope } from "./cli-protocol";
 import { anthropicOutputSchema } from "./anthropic";
-import { runCli, subscriptionEnvironment, type CliRunner } from "./cli-process";
+import { runCli, subscriptionEnvironment, type CliResult, type CliRunner } from "./cli-process";
 
 export type SubscriptionProvider = "codex" | "claude";
 export interface SubscriptionReadiness { installed: boolean; authenticated: boolean; subscription: boolean; ready: boolean; authentication?: "chatgpt" | "api-key" | "claude-subscription"; message: string }
 export interface SubscriptionOptions { runner?: CliRunner; timeoutMs?: number; signal?: AbortSignal }
 const claudeIsolation = ["--safe-mode", "--restricted", "--setting-sources", "", "--settings", JSON.stringify({disableAllHooks: true, apiKeyHelper: "", forceLoginMethod: "claudeai"})];
+/** `claude auth status` under the same isolation as a scan turn. */
+export const claudeAuthStatusArgs: readonly string[] = [...claudeIsolation, "auth", "status", "--json"];
+/** The typed parts of one isolated Claude Code turn; the prompt itself goes to standard input. */
+export interface ClaudeTurn { system: string; schema: string; model: string; effort?: ReasoningEffort }
+/** The one place the isolated Claude Code turn command is built: no tools, no MCP servers, no hooks, no session. */
+export function claudeTurnArgs(turn: ClaudeTurn): string[] {
+  return [...claudeIsolation, "--system-prompt", turn.system, "--print", "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--no-session-persistence", "--no-chrome", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--output-format", "stream-json", "--verbose", "--json-schema", turn.schema, "--model", turn.model, ...(turn.effort ? ["--effort", turn.effort] : [])];
+}
+/** What a client hands to the process that runs one turn. */
+export interface SubscriptionTurn { args: string[]; cwd: string; prompt: string; instructions: string; schema: string; signal: AbortSignal; onStdoutLine: (line: string) => void }
 const codexDisabledFeatures = ["shell_tool", "unified_exec", "code_mode", "code_mode_host", "hooks", "plugins", "remote_plugin", "apps", "browser_use", "browser_use_external", "computer_use", "in_app_browser", "image_generation", "view_image", "multi_agent", "multi_agent_v2", "memories", "skill_search", "skill_mcp_dependency_install", "workspace_dependencies", "sleep_tool", "goals"];
 
 /** Ask the official CLI about login mode; never inspect or copy credential files. Raw output stays private. */
 export async function probeSubscriptionLogin(provider: SubscriptionProvider, options: SubscriptionOptions = {}): Promise<SubscriptionReadiness> {
   const runner = options.runner ?? runCli, directory = await mkdtemp(join(tmpdir(), "openhack-login-"));
   try {
-    const result = await runner({command: provider, args: provider === "codex" ? ["--no-daemon", "login", "status"] : [...claudeIsolation, "auth", "status", "--json"], cwd: directory, env: subscriptionEnvironment(), signal: options.signal ?? new AbortController().signal, timeoutMs: 15_000});
+    const result = await runner({command: provider, args: provider === "codex" ? ["--no-daemon", "login", "status"] : [...claudeAuthStatusArgs], cwd: directory, env: subscriptionEnvironment(), signal: options.signal ?? new AbortController().signal, timeoutMs: 15_000});
     if (provider === "codex") {
       const text = `${result.stdout}\n${result.stderr}`;
       const subscription = result.exitCode === 0 && /^Logged in using ChatGPT\b/im.test(text) && !/API\s*key/i.test(text);
@@ -54,10 +64,18 @@ abstract class SubscriptionClient implements AgentClient {
     this.runner = options.runner ?? runCli;
   }
   protected abstract args(schemaFile: string, schema: string, instructionsFile: string, readiness: SubscriptionReadiness, instructions: string): string[];
+  /** Whether this client can run now. The local CLIs answer through their own login status. */
+  protected probe(signal: AbortSignal): Promise<SubscriptionReadiness> {
+    return probeSubscriptionLogin(this.provider, {runner: this.runner, signal});
+  }
+  /** Runs one turn. Rejects with the first error onStdoutLine raised, after the turn's process has stopped. */
+  protected execute(turn: SubscriptionTurn): Promise<CliResult> {
+    return this.runner({command: this.provider, args: turn.args, cwd: turn.cwd, input: turn.prompt, env: subscriptionEnvironment(), signal: turn.signal, timeoutMs: this.options.timeoutMs, onStdoutLine: turn.onStdoutLine});
+  }
   async run<T>(options: AgentOptions<T>): Promise<T> {
     const allowTools = options.allowTools !== false;
     options.signal.throwIfAborted();
-    this.readiness ??= probeSubscriptionLogin(this.provider, {runner: this.runner, signal: options.signal});
+    this.readiness ??= this.probe(options.signal);
     const readiness = await this.readiness;
     if (!readiness.ready) this.readiness = undefined;
     options.signal.throwIfAborted();
@@ -116,7 +134,7 @@ abstract class SubscriptionClient implements AgentClient {
         let envelope: Envelope<T>;
         try {
           const onStdoutLine = this.provider === "claude" ? createClaudeProtocolMonitor(toolSet) : (line: string) => inspectEvent(this.provider, line);
-          const result = await this.runner({command: this.provider, args: this.args(schemaFile, schema, instructionsFile, readiness, instructions), cwd: directory, input: prompt, env: subscriptionEnvironment(), signal: options.signal, timeoutMs: this.options.timeoutMs, onStdoutLine});
+          const result = await this.execute({args: this.args(schemaFile, schema, instructionsFile, readiness, instructions), cwd: directory, prompt, instructions, schema, signal: options.signal, onStdoutLine});
           if (result.exitCode !== 0 && /unexpected argument|unrecognized option|unknown (?:option|feature)|invalid value.*(?:flag|argument)/i.test(result.stderr)) throw new Error(`Update the official ${this.provider === "codex" ? "Codex" : "Claude Code"} CLI: required scanner isolation flags are unsupported.`);
           if (result.exitCode !== 0) throw new Error(`${this.provider === "codex" ? "Codex" : "Claude Code"} exited before completing the request. Check subscription access and model availability.`);
           options.signal.throwIfAborted();
@@ -184,6 +202,6 @@ export class ClaudeCodeClient extends SubscriptionClient {
     if (reasoning && !["low", "medium", "high", "xhigh"].includes(reasoning)) throw new Error("Claude Code reasoning must be low, medium, high, or xhigh.");
   }
   protected args(_schemaFile: string, schema: string, _instructionsFile: string, _readiness: SubscriptionReadiness, instructions: string): string[] {
-    return [...claudeIsolation, "--system-prompt", instructions, "--print", "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--no-session-persistence", "--no-chrome", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--output-format", "stream-json", "--verbose", "--json-schema", schema, "--model", this.model, ...(this.reasoning ? ["--effort", this.reasoning] : [])];
+    return claudeTurnArgs({system: instructions, schema, model: this.model, ...(this.reasoning ? {effort: this.reasoning} : {})});
   }
 }
